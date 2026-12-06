@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     # API
     API_V1_PREFIX: str = "/api/v1"
     
+    # CORS
+    # Comma-separated list of allowed origins, or "*" for any origin.
+    # "*" cannot be combined with CORS_ALLOW_CREDENTIALS=True.
+    CORS_ALLOW_ORIGINS: str = "*"
+    CORS_ALLOW_CREDENTIALS: bool = False
+    
     # Database
     DATABASE_URL: str
     

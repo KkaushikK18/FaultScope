@@ -7,6 +7,7 @@ associated preprocessing artifacts (scalers, etc.).
 
 import os
 import json
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional
 from datetime import datetime
@@ -226,3 +227,69 @@ class ModelLoader:
             logger.info(f"Deleted model: {model_path}")
         else:
             logger.warning(f"Model not found: {model_path}")
+
+
+# ---------------------------------------------------------------------------
+# Process-wide detector cache
+#
+# Loading a trained model means deserializing a joblib file, which is far too
+# expensive to repeat on every request. The detector is therefore loaded once
+# per process and shared by all AnomalyService instances; call
+# reload_shared_ml_detector() to pick up a newly trained model.
+# ---------------------------------------------------------------------------
+
+_shared_detector_lock = threading.Lock()
+_shared_detector: Optional[IsolationForestDetector] = None
+_shared_detector_initialized = False
+
+
+def _load_latest_detector() -> Optional[IsolationForestDetector]:
+    """
+    Load the latest trained model from disk.
+    
+    Returns:
+        Optional[IsolationForestDetector]: Loaded detector, or None if no
+        trained model is available yet
+    """
+    try:
+        detector = ModelLoader().load_isolation_forest(use_latest=True)
+        logger.info("Successfully loaded ML detector")
+        return detector
+    except ModelNotFoundException:
+        logger.warning("No trained ML model found - using rule-based detector only")
+        return None
+
+
+def get_shared_ml_detector() -> Optional[IsolationForestDetector]:
+    """
+    Get the process-wide ML detector, loading it from disk at most once.
+    
+    Returns:
+        Optional[IsolationForestDetector]: Cached detector, or None if no
+        trained model is available
+    """
+    global _shared_detector, _shared_detector_initialized
+    
+    with _shared_detector_lock:
+        if not _shared_detector_initialized:
+            _shared_detector = _load_latest_detector()
+            _shared_detector_initialized = True
+        
+        return _shared_detector
+
+
+def reload_shared_ml_detector() -> Optional[IsolationForestDetector]:
+    """
+    Re-read the latest model from disk and replace the cached detector.
+    
+    Returns:
+        Optional[IsolationForestDetector]: Newly loaded detector, or None if
+        no trained model is available
+    """
+    global _shared_detector, _shared_detector_initialized
+    
+    with _shared_detector_lock:
+        _shared_detector = _load_latest_detector()
+        _shared_detector_initialized = True
+        
+        return _shared_detector

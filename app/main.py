@@ -5,12 +5,14 @@ This is the entry point for the FaultScope API server.
 """
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.logging import setup_logging, get_logger
-from app.database.connection import init_db
+from app.database.connection import engine, init_db
 
 # Initialize logging
 setup_logging()
@@ -53,11 +55,37 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Add CORS middleware (configure as needed for production)
+
+def _parse_cors_origins(raw: str) -> list:
+    """
+    Parse the comma-separated CORS_ALLOW_ORIGINS setting.
+    
+    Args:
+        raw: Comma-separated origin list, or "*" for any origin
+        
+    Returns:
+        list: Allowed origins (falls back to ["*"] if nothing usable is set)
+    """
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["*"]
+
+
+cors_origins = _parse_cors_origins(settings.CORS_ALLOW_ORIGINS)
+
+# Browsers reject "Access-Control-Allow-Origin: *" on credentialed requests,
+# so the wildcard origin and credentials are mutually exclusive.
+if "*" in cors_origins and settings.CORS_ALLOW_CREDENTIALS:
+    raise ValueError(
+        "Invalid CORS configuration: CORS_ALLOW_ORIGINS='*' cannot be combined "
+        "with CORS_ALLOW_CREDENTIALS=true. Set CORS_ALLOW_ORIGINS to the explicit "
+        "list of trusted origins (comma-separated) or set "
+        "CORS_ALLOW_CREDENTIALS=false."
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -65,7 +93,7 @@ app.add_middleware(
 
 @app.get("/")
 async def root():
-    """Root endpoint - health check"""
+    """Root endpoint - service information"""
     return {
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
@@ -74,9 +102,35 @@ async def root():
 
 
 @app.get("/health")
-async def health():
-    """Health check endpoint"""
-    return {"status": "healthy"}
+def health():
+    """
+    Health check endpoint.
+    
+    Checks liveness *and* database readiness by running a trivial query, so
+    orchestrators and load balancers stop sending traffic to an instance that
+    is up but cannot serve requests.
+    
+    Returns:
+        dict: Health status (200) when the database answers
+        JSONResponse: 503 when the database is unavailable
+    """
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.error(f"Health check failed: database unavailable: {e}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "unhealthy",
+                "checks": {"database": "unavailable"}
+            }
+        )
+    
+    return {
+        "status": "healthy",
+        "checks": {"database": "ok"}
+    }
 
 
 # API routes
