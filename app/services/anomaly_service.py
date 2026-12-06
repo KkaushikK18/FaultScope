@@ -21,8 +21,11 @@ from app.ml.features.feature_extractor import FeatureExtractor
 from app.ml.detectors.base_detector import BaseDetector
 from app.ml.detectors.rule_based import RuleBasedDetector
 from app.ml.detectors.isolation_forest import IsolationForestDetector
-from app.ml.model_loader import ModelLoader
-from app.core.exceptions import ServiceNotFoundException, ModelNotFoundException
+from app.ml.model_loader import (
+    get_shared_ml_detector,
+    reload_shared_ml_detector
+)
+from app.core.exceptions import ServiceNotFoundException
 from app.core.logging import get_logger
 from app.services.service_manager import ServiceManager
 from app.core.config import get_settings
@@ -48,23 +51,24 @@ class AnomalyService:
         self.db = db
         self.service_manager = ServiceManager(db)
         self.feature_extractor = FeatureExtractor()
-        self.model_loader = ModelLoader()
         
         # Initialize detectors
         self.rule_detector = RuleBasedDetector()
         self.ml_detector: Optional[IsolationForestDetector] = None
         
-        # Try to load ML model
+        # Attach the shared ML model (read from disk at most once per process)
         self._load_ml_model()
     
     def _load_ml_model(self) -> None:
-        """Attempt to load the latest trained ML model."""
-        try:
-            self.ml_detector = self.model_loader.load_isolation_forest(use_latest=True)
-            logger.info("Successfully loaded ML detector")
-        except ModelNotFoundException:
-            logger.warning("No trained ML model found - using rule-based detector only")
-            self.ml_detector = None
+        """
+        Attach the process-wide ML detector.
+        
+        The model is deserialized from disk only on the first call in this
+        process (or after an explicit reload). Every AnomalyService instance
+        shares the same detector object, so ingesting telemetry no longer
+        re-reads the joblib files on every request.
+        """
+        self.ml_detector = get_shared_ml_detector()
     
     def detect_from_telemetry(
         self,
@@ -265,13 +269,14 @@ class AnomalyService:
         """
         Reload the ML model from disk.
         
-        Useful after training a new model.
+        Replaces the shared, process-wide detector so that every subsequent
+        request uses the newly trained model. Useful after training.
         
         Returns:
             bool: True if model loaded successfully
         """
         try:
-            self._load_ml_model()
+            self.ml_detector = reload_shared_ml_detector()
             return self.ml_detector is not None
         except Exception as e:
             logger.error(f"Failed to reload ML model: {e}")
