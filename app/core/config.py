@@ -4,7 +4,8 @@ Loads configuration from environment variables with sensible defaults.
 """
 
 from functools import lru_cache
-from typing import Optional
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,8 @@ class Settings(BaseSettings):
     
     # API
     API_V1_PREFIX: str = "/api/v1"
+    CORS_ORIGINS: str = ""
+    CORS_ALLOW_CREDENTIALS: bool = False
     
     # Database
     DATABASE_URL: str
@@ -47,6 +50,21 @@ class Settings(BaseSettings):
     SEVERITY_HIGH_SCORE: float = 0.75
     SEVERITY_MEDIUM_SCORE: float = 0.5
     
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Return configured browser origins from a comma-separated setting."""
+        return [
+            origin.strip()
+            for origin in self.CORS_ORIGINS.split(",")
+            if origin.strip()
+        ]
+
+    @model_validator(mode="after")
+    def validate_cors_configuration(self) -> "Settings":
+        if "*" in self.cors_origin_list and self.CORS_ALLOW_CREDENTIALS:
+            raise ValueError("CORS wildcard origins cannot be used with credentials")
+        return self
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -54,7 +72,7 @@ class Settings(BaseSettings):
     )
 
 
-@lru_cache()
+@lru_cache
 def get_settings() -> Settings:
     """
     Get cached settings instance.

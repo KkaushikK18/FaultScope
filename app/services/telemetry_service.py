@@ -172,7 +172,12 @@ class TelemetryService:
             
         Returns:
             List[TelemetryRecord]: Latest telemetry records
+
+        Raises:
+            ServiceNotFoundException: If service doesn't exist
         """
+        self.service_manager.get_service_by_id(service_id)
+
         return self.db.query(TelemetryRecord).filter(
             TelemetryRecord.service_id == service_id
         ).order_by(desc(TelemetryRecord.timestamp)).limit(count).all()
@@ -193,7 +198,12 @@ class TelemetryService:
             
         Returns:
             int: Number of telemetry records
+
+        Raises:
+            ServiceNotFoundException: If service doesn't exist
         """
+        self.service_manager.get_service_by_id(service_id)
+
         query = self.db.query(TelemetryRecord).filter(
             TelemetryRecord.service_id == service_id
         )

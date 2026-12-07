@@ -1,20 +1,15 @@
 # FaultScope Problems and Fix Report
 
 **Review date:** 2026-12-07  
-**Scope:** Project brief, Markdown guides and milestone summaries, application code, database models, API schemas/routes, ML code and model metadata, scripts, Docker configuration, and tests.
+**Scope:** v0.1 project brief, Markdown guides and milestone notes, API and service code, database models/migrations, telemetry schemas, ML model handling, Docker Compose configuration, and tests.
 
-This report distinguishes the high-priority problems fixed in this change from findings that remain for a later pass. The project brief describes a larger future AIOps platform, but the immediate acceptance target is v0.1: normalized telemetry → persistence → anomaly detection → incident creation and retrieval.
+The project brief describes a larger future AIOps platform. The current v0.1 acceptance path is normalized telemetry → persistence → anomaly detection → incident creation and retrieval. This report records the original high- and medium-priority fixes and a subsequent read-only audit. That re-audit found additional edge cases that remain open; they are clearly separated from the completed fixes below.
 
 ## Executive summary
 
-Two high-priority gaps prevented the v0.1 workflow from working correctly:
+The v0.1 pipeline previously had high-priority gaps: anomalies did not create or expose incidents, and route exceptions could be rewritten by the database dependency. Those were fixed earlier. The medium-priority findings from the previous audit were also addressed. A fresh read-only review found further operational and edge-case issues, recorded below as open rather than claiming the codebase is issue-free.
 
-1. Anomaly results were stored, but incidents were never created or exposed through the API.
-2. The database dependency caught exceptions thrown by route handlers and rewrote expected HTTP errors as database 503 responses. It also did not retain the database generator for the duration of the request.
-
-Both are fixed. The telemetry, anomaly, and incident records now share a transaction, active incidents are deduplicated per service, and incident list/read/update routes are registered. Detection failures roll back the pending telemetry transaction and return an error rather than silently returning success.
-
-The added Docker ignore file also prevents local environment files and the host virtual environment from entering the image build context. The report file itself is explicitly unignored in `.gitignore` so Git can track it.
+Telemetry, anomaly results, and incident updates now share a transaction. Models are selected by service, model artifacts are published through atomic pointers, old databases are adopted only after schema checks, and Compose reports API readiness based on PostgreSQL connectivity. The existing persistent PostgreSQL database was validated and adopted without deleting its data; separate temporary databases were used for tests.
 
 ## High-priority problems fixed
 
@@ -22,140 +17,339 @@ The added Docker ignore file also prevents local environment files and the host 
 
 **Problem and cause**
 
-`AnomalyService` previously persisted an `AnomalyResult` and returned it. There was no incident service, no call from anomaly detection to incident management, and no incident router registered in the FastAPI application. An incident database model and Pydantic schemas existed, but they were unused.
+`AnomalyService` persisted an `AnomalyResult` and returned it. There was no incident service call from detection and no incident router registered in FastAPI. The incident database model and schemas existed but were unused.
 
-**Effect on the project**
+**Effect**
 
-The central v0.1 acceptance flow could not complete: detecting abnormal telemetry did not create an incident, and callers had no incident API to query. Incident status transitions, severity, and duplicate suppression were also absent.
+The central v0.1 flow stopped at anomaly detection: no incident was created or queryable through the API. Deduplication, severity, and incident lifecycle behavior were missing.
 
 **Fix**
 
-- Added `app/services/incident_service.py` for incident creation, active-incident deduplication, querying, and lifecycle updates.
-- Added `app/services/incident_severity.py` as a dedicated severity policy. ML scores use the configured severity thresholds; rule-based results, which have no score, use the number of triggered rules. This is a severity mapping, not a probability calibration.
-- Connected `AnomalyService.detect_from_telemetry` to create or update an incident whenever a detector marks a record anomalous.
-- Deduplicated on active statuses (`open` and `investigating`). The service row is locked while checking/creating an incident so concurrent anomaly requests for the same service are serialized on PostgreSQL.
-- Repeated evidence updates `anomaly_count`, `last_seen_at`, the latest anomaly ID, and the latest detector metadata. Severity can escalate but does not decrease while the incident remains active.
-- Added `GET /api/v1/incidents/` with service/status/severity filters and pagination, `GET /api/v1/incidents/{incident_id}`, and `PATCH /api/v1/incidents/{incident_id}`.
-- Incident resolution records `resolved_at`; reopening an incident clears it.
-- Registered the incident router in `app/main.py`.
+- Added `app/services/incident_service.py` for incident creation, active-incident deduplication, filtering, and lifecycle updates.
+- Added `app/services/incident_severity.py`. ML scores use configured severity thresholds; rule-based results use triggered-rule count because they have no score. This is a severity mapping, not probability calibration.
+- Connected anomaly detection to incident creation/update.
+- Deduplicated active incidents (`open` and `investigating`) per service. The service row is locked during create/update so concurrent anomaly requests for the same service are serialized on PostgreSQL.
+- Repeated evidence updates count, last-seen time, latest anomaly reference, and detector metadata. Severity can escalate but not decrease while the incident remains active.
+- Registered `GET /api/v1/incidents/`, `GET /api/v1/incidents/{incident_id}`, and `PATCH /api/v1/incidents/{incident_id}`.
+- Resolution records `resolved_at`; reopening clears it.
 
 **Validation**
 
-The PostgreSQL-backed integration test posts anomalous telemetry through the telemetry route, verifies one incident is updated for repeated events, exercises list and patch endpoints, verifies resolution, and confirms a new incident is opened after the prior one is resolved.
+The PostgreSQL-backed integration test posts anomalous telemetry, checks deduplication, exercises list/update/resolution routes, and verifies a new incident is created after the previous incident is resolved.
 
 ### 2. Database dependency rewrote normal route errors
 
 **Problem and cause**
 
-`get_database_session` wrapped `yield` in `except Exception`. FastAPI passes endpoint exceptions through yielded dependencies during cleanup, so expected route errors such as 400, 404, and 409 could be caught and replaced with `503 Database service unavailable`. It also called `next(get_db())` on a temporary generator, which could close the session before the route finished using it. If acquisition failed before assigning `db`, the `finally` block could also reference an unbound variable.
+`get_database_session` caught exceptions around `yield`. FastAPI propagates endpoint exceptions through yielded dependencies during teardown, so expected errors such as 400, 404, and 409 could be changed into `503 Database service unavailable`. The dependency also advanced a temporary generator, risking premature session closure, and could reference an unassigned session during cleanup.
 
-**Effect on the project**
+**Effect**
 
-Clients could receive the wrong status and message for ordinary validation, missing-resource, and duplicate-resource cases. Session lifetime was not reliably scoped to the request.
+Clients received incorrect responses for ordinary validation and missing/duplicate-resource cases, and session lifetime was not reliably request-scoped.
 
 **Fix**
 
-`get_database_session` now retains the `get_db()` generator until request teardown and closes that generator in `finally`. Error translation is limited to session acquisition; exceptions raised by route handlers are not caught by the dependency and retain their intended status. A session-acquisition error still maps to 503, and the unbound-session cleanup path is removed.
+The dependency now retains the `get_db()` generator for the whole request and closes it in `finally`. Only session acquisition errors map to 503; route exceptions propagate unchanged.
 
 **Validation**
 
-Unit tests inject 400, 404, and 409 exceptions through the yielded dependency and assert each exception is propagated unchanged. A separate test verifies session-acquisition failure maps to 503 and the generator is closed.
+Unit tests verify 400/404/409 exceptions propagate and acquisition failures map to 503 with generator cleanup.
 
-### 3. Failure during anomaly processing could be reported as success or leave partial data
-
-This was addressed as part of making incident creation reliable.
+### 3. Detection failures could be reported as success or leave partial data
 
 **Problem and cause**
 
-Telemetry was committed before detection. Detection exceptions were logged and swallowed, so the API could return 201 even though no anomaly result or incident existed. Model initialization also occurred outside the inner detection handler.
+Telemetry was committed before detection. Detection errors were logged and swallowed, which could return success with telemetry but no anomaly/incident. Model initialization also occurred outside the guarded detection block.
 
-**Effect on the project**
+**Effect**
 
-The caller could not tell that detection had failed; the database could contain telemetry without the anomaly/incident result required by the v0.1 pipeline.
+Callers could not distinguish successful end-to-end processing from a detector failure, and the database could contain a partial pipeline result.
 
 **Fix**
 
-- `TelemetryService.ingest_telemetry` supports a caller-owned transaction.
-- The telemetry route flushes the telemetry row without committing it.
-- Anomaly persistence and incident creation/update now flush into that same SQLAlchemy transaction; the anomaly service commits after all required work succeeds.
-- The anomaly service is constructed inside the guarded processing block.
-- On detection/incident failure, the route rolls back and returns 500 with an explicit message that telemetry was not stored.
+- Telemetry ingestion supports a caller-owned transaction.
+- The route flushes telemetry without committing; anomaly persistence and incident changes join the same transaction.
+- Detection/incident failures roll back the transaction and return an error stating telemetry was not stored.
+- Model construction and detection run inside the guarded processing block.
 
 **Validation**
 
-An integration test forces detection to fail, verifies a 500 response, and confirms no telemetry record remains for that request.
+The integration test forces detection to fail, expects HTTP 500, and verifies the telemetry row was rolled back.
 
 ### 4. Docker build context included local-only files
 
 **Problem and cause**
 
-The Dockerfile copied the entire build context, and no `.dockerignore` existed. `.gitignore` does not filter Docker build contexts. This could copy the local virtual environment and `.env` files into the image; the virtual environment also made builds unnecessarily large and slow.
+The Dockerfile copied the full context and no `.dockerignore` existed. `.gitignore` does not filter Docker build contexts, so local virtual environments, caches, and `.env` files could be included, making builds slow and risking local configuration exposure.
 
 **Fix**
 
-Added `.dockerignore` rules for `.env` files, virtual environments, Git data, Python caches, and test/build artifacts. The trained model directory remains available to the image as needed. A clean Docker image build then completed successfully.
+Added `.dockerignore` exclusions for environment files, virtual environments, Git data, Python caches, and test/build artifacts. Model artifacts remain available to the image as required. The report is explicitly unignored in `.gitignore` so it can be tracked.
 
 **Security note**
 
-Private environment files were not opened or inspected. The risk was that Docker could include them, not a verified claim that a particular secret was present. The new ignore rules exclude them from future image builds.
+Private environment files and serialized model binaries were not opened or inspected. The issue was that Docker could include local files, not a claim that a specific secret was present.
 
-## Other findings still open
+## Previously identified medium-priority problems fixed
 
-These were not part of the high-priority fix requested in this pass. They remain relevant to project correctness or readiness.
+### 1. A model trained for one service could score another service
 
-### 1. The latest Isolation Forest is global, while training is per service
+**Problem and cause**
 
-`scripts/train_anomaly_model.py` filters training data by one service ID and saves that ID in model metadata. `ModelLoader` publishes every run to one `isolation_forest_latest` alias, and inference does not compare that metadata with the incoming service ID. The checked-in model metadata is for one specific service.
+Training data is filtered by service and saved with that service ID, but inference previously resolved one global `latest` model without checking its training service. Retraining for one service could replace the model used by all services.
 
-**Effect:** multiple services may be scored against a model trained on another service's telemetry; retraining for one service replaces the shared model. A future change should either use per-service model selection or explicitly define and evaluate a shared model strategy.
+**Effect**
 
-### 2. Non-finite/extreme telemetry values are not fully rejected
+A service could be scored against another service's traffic distribution, and model availability depended on whichever service trained most recently.
 
-`request_rate` and `p95_latency_ms` have nonnegative constraints but no finite-value check or practical upper bound. Feature extraction casts values to `float32`, where extreme finite values can overflow to infinity. This can make detection fail even though the telemetry row passed schema validation.
+**Fix**
 
-**Suggested follow-up:** reject NaN/infinity explicitly in the Pydantic contract and decide domain-appropriate maximums or use a safe numeric representation in feature extraction.
+- Inference resolves model artifacts by service ID and verifies the model metadata matches that ID.
+- Versioned model directories are immutable; service-specific and global JSON pointers are published with a same-directory temporary file and `os.replace` only after artifacts are written.
+- Legacy model directories remain discoverable only when their metadata identifies the requested service.
+- A missing, corrupt, or mismatched model falls back to the rule-based detector instead of applying another service's model.
+- The shared detector cache is keyed by model root and service ID, fingerprints metadata/model/scaler artifacts, and supports explicit reload/invalidation.
 
-### 3. Latest/count queries do not validate service existence
+**Validation**
 
-`TelemetryService.get_latest_telemetry` and `count_telemetry`, plus `AnomalyService.count_anomalies`, query by UUID without first checking that the service exists. Unknown IDs can return an empty list/count instead of 404.
+`tests/unit/test_ml_model_artifacts.py` covers service matching, pointer publication, corrupt/missing artifacts, and legacy compatibility. The full suite passed after these changes.
 
-### 4. Model artifact handling needs hardening
+### 2. Non-finite and extreme telemetry values could break detection; some unknown-service queries returned empty results
 
-- The API constructs `AnomalyService` and loads model artifacts from disk for each request that uses that service, adding repeated disk I/O and deserialization.
-- Publishing the `latest` model deletes the old directory and copies the replacement in place. A concurrent load can observe a partial directory; publication should eventually be atomic.
-- The model path is relative to the process working directory. Training and inference launched from different directories can use different model locations.
-- Normalized Isolation Forest scores are clamped to the min/max observed during training. Scores beyond that range saturate at 0 or 1 and should not be treated as calibrated probabilities.
+**Problem and cause**
 
-### 5. Existing-database schema evolution has no migration workflow
+NaN/infinity were not rejected consistently, and extreme finite metrics could overflow when ML libraries narrowed data to `float32`. `get_latest_telemetry`, `count_telemetry`, and `count_anomalies` did not check that the service existed.
 
-Application startup uses `Base.metadata.create_all()`. That creates missing tables, but it does not alter existing tables to match changed models. Alembic is listed as a dependency, but no migration configuration or migration directory was found.
+**Effect**
 
-### 6. Readiness and deployment configuration are development-oriented
+Invalid telemetry could fail during detection after passing request validation. Unknown service IDs could look like valid empty results instead of returning the project’s service-not-found response.
 
-- `/health` always reports healthy and does not check database connectivity; Compose has no API health check.
-- CORS allows every origin while credentials are enabled. Configure explicit trusted origins before using credentialed browser requests.
-- Compose uses a fixed database password, `DEBUG=true` (which enables SQL echo), and Uvicorn reload. Treat this Compose file as local development configuration, not production deployment configuration.
+**Fix**
 
-### 7. Service deletion can be expensive for high-volume services
+- Pydantic rejects non-finite metric values.
+- `request_rate` and `p95_latency_ms` now have a documented, generous upper contract limit of `1e12`; `app/core/telemetry_limits.py` is the shared source for the limits.
+- Feature extraction uses `float64`, rejects non-finite numbers, negative metrics, and values outside the same metric ranges. This also protects training/direct extractor callers that bypass the API schema.
+- Latest telemetry and both telemetry/anomaly count methods validate service existence before querying, allowing the existing API error mapping to return 404.
 
-The SQLAlchemy service relationships use ORM delete cascades. Deleting a service can load and delete related telemetry rows through the ORM rather than relying solely on database-side `ON DELETE CASCADE`. For large telemetry histories this can be slow and memory-intensive.
+**Effect on clients**
 
-### 8. Documentation and test status are inconsistent
+Telemetry with `request_rate` or `p95_latency_ms` above `1e12` is now invalid and must be corrected or handled upstream. The limit is intentionally far above normal service telemetry while avoiding unsafe ML inputs.
 
-- `README.md` still says API routes are coming in a later milestone, although service, telemetry, and anomaly routes are present.
-- The milestone summaries describe completion, but before this change the test directories had no pytest test cases; the PowerShell script is a smoke/integration script rather than a comprehensive automated suite.
-- `test_milestone2.ps1` uses a fixed service name/environment, so rerunning it against the same database can hit the service uniqueness constraint.
-- `.gitignore` ignores `*.md` and `*.ps1` broadly. `!problems.md` was added so this report can be tracked, but other future Markdown/PowerShell files may still be ignored.
+**Validation**
 
-### 9. Live telemetry collection is not implemented yet
+Unit tests cover NaN/infinity, maximum accepted and rejected finite values, feature extraction through all entry points, and missing-service behavior.
 
-The current application accepts normalized telemetry through its API. There is no Prometheus/OpenTelemetry collector integration in the reviewed code. The project brief explicitly sequences simulated/API telemetry first and live collection later, so this is a planned phase rather than a defect in the current API-first milestone. It remains necessary for the eventual live-product demonstration.
+### 3. Model artifact loading and publication were inefficient and fragile
+
+**Problem and cause**
+
+The API could deserialize artifacts repeatedly, paths depended on the process working directory, and replacing a shared `latest` directory in place could expose partial files to concurrent inference. Corrupt artifacts could interrupt requests.
+
+**Effect**
+
+Repeated disk I/O increased request cost; training and inference from different working directories could use different model locations; concurrent reloads could observe incomplete artifacts.
+
+**Fix**
+
+- Model paths resolve relative to the repository root (or an explicitly configured absolute directory); the training script also resolves project imports and `.env` relative to the project root.
+- Models are written to immutable versioned directories, and JSON pointers are atomically replaced after all artifacts are complete.
+- A fingerprinted shared detector cache avoids repeated deserialization and refreshes after artifacts change or an explicit reload.
+- Invalid metadata/artifacts are logged and treated as unavailable, allowing rule-based fallback.
+- Older `*_latest` directory layouts remain readable for compatibility.
+
+**Validation**
+
+Artifact and loader unit tests passed as part of the full suite.
+
+### 4. Existing database schema changes had no migration workflow
+
+**Problem and cause**
+
+Startup used `Base.metadata.create_all()`, which creates missing tables but does not evolve existing tables. Alembic was present as a dependency but had no configuration or migration history.
+
+**Effect**
+
+Model changes could leave existing databases silently out of date. Blindly marking an old database migrated could also skip required tables, columns, constraints, or indexes.
+
+**Fix**
+
+- Added `alembic.ini`, `migrations/env.py`, and the `0001_current_schema` baseline migration.
+- Startup applies Alembic migrations. Empty databases receive the baseline schema.
+- An unversioned database is adopted only after required tables, columns, compatible types/nullability, primary keys, unique constraints, foreign keys, check constraints, and expected indexes are validated. Partial/incompatible schemas are rejected before stamping; extra tables/columns/indexes are left untouched.
+- PostgreSQL’s `FLOAT` / `double precision` alias is normalized during validation. The first check against the existing database exposed this alias mismatch; it was corrected. The initial failed check made no schema changes.
+- The baseline downgrade deliberately refuses to drop application data.
+
+**Validation**
+
+A fresh isolated database migrated to revision `0001_current_schema`. The existing persistent database passed complete legacy-schema validation and `init_db()` adoption. The database volume was preserved; only the Alembic revision metadata was added to record the validated baseline.
+
+### 5. Readiness, CORS, and Compose defaults were unsafe or misleading
+
+**Problem and cause**
+
+`/health` always returned healthy, even if PostgreSQL was unavailable; Compose had no API health check. CORS allowed all origins together with credentials. Compose hard-coded a password, enabled SQL debug echo, and used reload in its default container command.
+
+**Effect**
+
+Orchestrators could route traffic to an API that could not process requests, browser credentials could be exposed to untrusted origins, and the default Compose setup looked more production-ready than it was.
+
+**Fix**
+
+- `/health` now executes `SELECT 1` and returns 503 on database failure. `/live` is a separate process liveness endpoint.
+- Compose checks `/health` and defaults `DEBUG` to false. The base API command no longer enables Uvicorn reload; the image’s models directory remains mounted for local training artifacts.
+- The PostgreSQL password is configurable with `FAULTSCOPE_POSTGRES_PASSWORD`; the existing local-only fallback is retained to avoid unexpectedly changing credentials for an existing volume. A password override does not change the role password already stored in a persistent PostgreSQL volume.
+- `CORS_ORIGINS` is an explicit comma-separated origin list, empty by default; credentials default to false. Configuration validation rejects wildcard origins when credentials are enabled.
+- Compose is documented as local development configuration, not a production deployment recipe.
+
+**Validation**
+
+Unit tests cover healthy/unavailable readiness, liveness, CORS defaults, origin parsing, and wildcard/credentials rejection. Docker Compose reported the API healthy, and live requests returned `{"status":"ready","database":"available"}` and `{"status":"alive"}`.
+
+### 6. README and milestone notes contradicted the implemented API
+
+**Problem and cause**
+
+`README.md` referred to a missing `.env.example`, described APIs as future work even though they existed, documented the old health response, and did not explain the actual Compose/data-retention behavior. The Milestone 3 summary and quickstart also claimed detection failures did not block ingestion and described incident management as a future milestone.
+
+**Effect**
+
+Following the README setup could fail immediately, and users could expect a successful telemetry response even though the current transactional behavior correctly fails and rolls back on detection errors.
+
+**Fix**
+
+- Updated `README.md` with working optional configuration, current API routes, readiness/liveness semantics, CORS and telemetry limits, current project status, and the difference between `docker compose stop`, `down`, and destructive `down -v`.
+- Corrected the Milestone 3 summary and quickstart to describe transactional failures, per-service model fallback, incident support, and the actual future roadmap.
+- Milestone 1 and 2 documents are historical milestone snapshots; their “next milestone” sections describe what was planned at that time, not current project status. `README.md` is the current overview.
+
+**Validation**
+
+Documentation was checked against the current routes, Compose configuration, schemas, and service behavior. Compose configuration validation passed.
+
+## Findings from the post-fix re-audit (not fixed)
+
+This was a read-only review; no application code was changed for the findings in this section. The preceding 75-test suite does not currently cover these cases.
+
+### 1. Database outages are not consistently returned as service-unavailable errors
+
+**Severity: Medium | Confidence: High**
+
+`get_database_session` catches errors while creating/advancing the session generator, but SQLAlchemy sessions acquire connections lazily. `get_db()` can yield successfully while PostgreSQL is already unreachable; a later query fails inside the route and most routes map that exception to HTTP 500. Telemetry persistence has a separate misclassification: `TelemetryService.ingest_telemetry` catches every flush/commit exception and wraps it in `InvalidTelemetryException`, which `POST /api/v1/telemetry/` maps to HTTP 400.
+
+**Effect:** clients can treat a transient infrastructure outage as invalid input and may not retry correctly. The readiness endpoint reports the database outage, but normal API responses still use inconsistent status codes.
+
+**References:** `app/database/connection.py:57-61`, `app/api/dependencies.py:23-35`, `app/services/telemetry_service.py:86-99`, `app/api/routes/telemetry.py:92-103`, and the generic error handlers in the other routes.
+
+### 2. Uppercase but valid service UUIDs can make trained models undiscoverable
+
+**Severity: Medium | Confidence: High**
+
+The training CLI accepts a UUID as an unnormalized string. That spelling is stored in model metadata and hashed to create the service pointer. At inference, service UUIDs are stringified from Python/PostgreSQL UUID objects in canonical lowercase form. The pointer hash and exact metadata comparison then differ for an uppercase CLI UUID, so `get_model_path_for_service` misses the trained artifact and inference silently uses the rule-based fallback.
+
+**Effect:** training reports success, but the trained model is not used for that service when its UUID was supplied in uppercase.
+
+**References:** `scripts/train_anomaly_model.py:103-114`, `app/ml/model_loader.py:42-53`, and `app/ml/model_loader.py:186-204`.
+
+### 3. Explicit `source: null` passes request validation but violates the database schema
+
+**Severity: Low | Confidence: High**
+
+`TelemetryRecordCreate.source` is `Optional[str]`, so Pydantic accepts explicit JSON `null`; the ORM column is `nullable=False`. The service forwards `None` to the insert. The flush fails, is wrapped as `InvalidTelemetryException`, and the route returns 400. Omitting `source` works because the schema default is `"api"`.
+
+**Effect:** two superficially equivalent “no source” requests behave differently: omission succeeds while explicit `null` fails as a persistence error.
+
+**References:** `app/schemas/telemetry.py:66-70`, `app/database/models/telemetry.py:67-71`, `app/services/telemetry_service.py:74-99`.
+
+### 4. Time-range query filters accept timezone-naive timestamps
+
+**Severity: Low | Confidence: High**
+
+Telemetry ingestion explicitly requires timezone-aware timestamps, but telemetry and anomaly query routes parse filters with `datetime.fromisoformat` and do not reject naive values. Their query schemas also have no timezone validator. PostgreSQL compares these against `TIMESTAMPTZ` columns using the database session timezone, so a filter without an offset can select different records in deployments with different timezone settings.
+
+**Effect:** identical API filters can have environment-dependent time-range semantics.
+
+**References:** `app/api/routes/telemetry.py:137-161, 240-263`, `app/api/routes/anomalies.py:54-79, 124-148`, `app/schemas/telemetry.py:86-99`, and `app/schemas/anomaly.py:56-69`.
+
+### 5. Valid `random_state=0` is replaced by the default seed
+
+**Severity: Low | Confidence: High**
+
+`IsolationForestDetector.__init__` selects configuration values with `value or default`. Since zero is a valid random seed, `IsolationForestDetector(random_state=0)` becomes the configured default (42 in the current settings). A direct runtime check confirmed this.
+
+**Effect:** explicitly requested deterministic training does not use the requested seed, and reported model parameters may not match caller intent.
+
+**Reference:** `app/ml/detectors/isolation_forest.py:51-54`.
+
+### 6. Detector status can report an unusable/corrupt model as available
+
+**Severity: Low | Confidence: High**
+
+`list_service_models()` sets `available` based only on whether `model.joblib` and `scaler.joblib` exist. It does not verify that they can be deserialized or used. `get_detector_info()` trusts this flag when reporting availability for any service. A runtime check with present but invalid artifact files returned `available: true`, although actual loading fails and inference falls back to rules.
+
+**Effect:** the detector-info API can tell operators that ML is available when the model cannot load.
+
+**References:** `app/ml/model_loader.py:262-285`, `app/services/anomaly_service.py:323-335`.
+
+### 7. The training CLI rejects the supported contamination boundary
+
+**Severity: Low | Confidence: High**
+
+The CLI help describes an upper bound of `0.5`, and scikit-learn accepts `contamination=0.5`, but validation uses `args.contamination < 0.5`. The valid boundary is rejected before training.
+
+**Effect:** callers cannot use the documented maximum supported contamination value.
+
+**Reference:** `scripts/train_anomaly_model.py:165-178`.
+
+### 8. Compose comment names the wrong password override variable
+
+**Severity: Low | Confidence: High**
+
+`docker-compose.yml:7` tells users to override `POSTGRES_PASSWORD`, while the actual interpolation at lines 8 and 29 uses `FAULTSCOPE_POSTGRES_PASSWORD`. The README names the actual variable, but a user following the Compose comment alone will silently keep the local fallback password.
+
+**Effect:** the comment can lead to a false assumption that the database password was changed.
+
+### 9. Compose password interpolation requires URL-safe characters
+
+**Severity: Low | Confidence: High**
+
+Compose interpolates `FAULTSCOPE_POSTGRES_PASSWORD` directly into a PostgreSQL URL. A reserved character such as `@` is parsed as URL syntax unless percent-encoded. A runtime check confirmed that a sample `p@ss` value parses as password `p` and changes the host to `ss@postgres`. The README warns users to use URL-safe characters, so there is a workaround, but Compose does not safely support arbitrary password strings.
+
+**Reference:** `docker-compose.yml:29`.
+
+### 10. Setup verification prints part of the database URL
+
+**Severity: Low | Confidence: High**
+
+`verify_setup.py:42` prints the first 50 characters of `DATABASE_URL`. Standard PostgreSQL URLs place username and password near the beginning, so this prefix can expose credentials in terminal history or shared CI logs.
+
+**Effect:** running a diagnostic script can leak database credentials even though the environment file itself is not displayed.
+
+### 11. Startup migration can race if multiple API instances initialize the same database
+
+**Severity: Deployment risk | Confidence: Medium**
+
+`init_db()` reads the current Alembic heads and then stamps/upgrades without a database-level migration lock. Two instances starting simultaneously against a fresh or unversioned database can both observe no revision and attempt the same DDL/stamp operations. The supplied Compose configuration runs one API container, so this is not a failure in the current single-instance setup; migrations should be serialized before scaling API replicas or workers.
+
+**Reference:** `app/database/connection.py:236-255`.
+
+## Lower-priority findings still open
+
+These additional findings are either later hardening work or explicitly outside the v0.1 implementation.
+
+1. **Isolation Forest score saturation:** scores are clamped to the observed training range. A score outside that range saturates at 0 or 1 and is not a calibrated probability. The API/docs should continue to treat it as a relative indicator; a future model evaluation should define an improved calibration strategy.
+2. **Service deletion cost:** ORM relationship cascades may load/delete large telemetry histories through the ORM. For high-volume production data, consider database-side cascade behavior, partitioning, retention, or asynchronous deletion.
+3. **Smoke-test and ignore-rule maintenance:** `test_milestone2.ps1` uses a fixed service/environment and can conflict on repeated runs. `.gitignore` broadly ignores Markdown and PowerShell files, so future docs/scripts may need explicit unignore rules.
+4. **Live collection is not implemented:** the current product accepts normalized telemetry through its API. OpenTelemetry/Prometheus collection is a planned later phase in the project brief, not a v0.1 API defect.
+5. **Production hardening remains out of scope:** authentication/authorization, rate limiting, secret management, deployment-specific CORS configuration, and production operational policies are not supplied by this local-development project configuration.
 
 ## Validation performed
 
-- Built the API Docker image successfully after adding `.dockerignore`.
-- Ran the unit and PostgreSQL-backed integration suite in Docker using the isolated `faultscope_test` database: **14 passed**.
-- Imported `app.main` in the Docker image and verified the incident routes are registered under `/api/v1/incidents`.
-- Pytest reports one pre-existing Pydantic warning: the field name `model_name` conflicts with a protected namespace. It did not fail the suite.
-- The local Windows virtual environment does not have pytest installed; tests were run with the project’s Docker image and pinned dependencies instead.
+- `docker compose config --quiet` passed.
+- `python -m compileall -q app migrations scripts tests` passed.
+- Docker API image build passed.
+- Full Docker-backed test suite: **75 passed**, with one existing Pydantic warning that `model_name` conflicts with the protected `model_` namespace.
+- Fresh isolated database migration reached `0001_current_schema`.
+- Existing persistent PostgreSQL schema passed complete legacy-schema validation and Alembic adoption. The PostgreSQL volume and application rows were not reset or deleted.
+- Compose API and PostgreSQL containers reached healthy status; readiness and liveness endpoints returned the expected responses.
+- After validation, both Compose containers were stopped with `docker compose stop`; the named database volume was preserved. The temporary `faultscope_test` and `faultscope_migration_test` databases were dropped.
+- The follow-up audit used disposable Docker one-off checks to confirm the newly listed input, UUID, random-seed, model-status, and URL-parsing edge cases; it did not start Compose services or change database contents.
 - Private environment files and serialized model binaries were not inspected.

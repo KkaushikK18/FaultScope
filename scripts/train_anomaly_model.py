@@ -13,11 +13,12 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 
-# Add parent directory to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Resolve project-relative settings and imports independently of the caller's CWD.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 # Load environment variables from .env file
-env_path = Path(__file__).parent.parent / '.env'
+env_path = PROJECT_ROOT / '.env'
 if env_path.exists():
     load_dotenv(env_path)
 else:

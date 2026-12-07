@@ -70,7 +70,9 @@ def test_anomalous_telemetry_creates_deduplicated_incident_and_api_lifecycle(
     api_client,
     monkeypatch,
 ):
-    monkeypatch.setattr(AnomalyService, "_load_ml_model", lambda self: None)
+    monkeypatch.setattr(
+        AnomalyService, "_load_ml_model", lambda self, service_id: None
+    )
 
     service = Service(
         service_name=f"incident-test-{uuid4()}",
@@ -160,7 +162,9 @@ def test_detection_failure_rolls_back_telemetry(db_session, api_client, monkeypa
     def fail_detection(self, telemetry_record, use_ml=True):
         raise RuntimeError("detector failed")
 
-    monkeypatch.setattr(AnomalyService, "_load_ml_model", lambda self: None)
+    monkeypatch.setattr(
+        AnomalyService, "_load_ml_model", lambda self, service_id: None
+    )
     monkeypatch.setattr(AnomalyService, "detect_from_telemetry", fail_detection)
 
     service = Service(

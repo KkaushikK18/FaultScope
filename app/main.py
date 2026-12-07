@@ -5,12 +5,14 @@ This is the entry point for the FaultScope API server.
 """
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+
+from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 from app.core.config import get_settings
-from app.core.logging import setup_logging, get_logger
-from app.database.connection import init_db
+from app.core.logging import get_logger, setup_logging
+from app.database.connection import engine, init_db
 
 # Initialize logging
 setup_logging()
@@ -53,11 +55,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Add CORS middleware (configure as needed for production)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -74,13 +75,29 @@ async def root():
 
 
 @app.get("/health")
-async def health():
-    """Health check endpoint"""
-    return {"status": "healthy"}
+def readiness():
+    """Readiness check: report healthy only when PostgreSQL is reachable."""
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.warning("Readiness check failed: database unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database service unavailable",
+        ) from exc
+
+    return {"status": "ready", "database": "available"}
+
+
+@app.get("/live")
+def liveness():
+    """Liveness check: the application process is responding."""
+    return {"status": "alive"}
 
 
 # API routes
-from app.api.routes import services, telemetry, anomalies, incidents
+from app.api.routes import anomalies, incidents, services, telemetry
 
 app.include_router(services.router, prefix=settings.API_V1_PREFIX)
 app.include_router(telemetry.router, prefix=settings.API_V1_PREFIX)

@@ -10,6 +10,8 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
+from app.core.telemetry_limits import MAX_P95_LATENCY_MS, MAX_REQUEST_RATE
+
 
 class TelemetryRecordBase(BaseModel):
     """
@@ -20,11 +22,26 @@ class TelemetryRecordBase(BaseModel):
     """
     service_id: UUID = Field(..., description="Service identifier")
     timestamp: datetime = Field(..., description="Telemetry timestamp (timezone-aware)")
-    cpu_usage_percent: float = Field(..., ge=0.0, le=100.0, description="CPU usage percentage")
-    memory_usage_percent: float = Field(..., ge=0.0, le=100.0, description="Memory usage percentage")
-    request_rate: float = Field(..., ge=0.0, description="Request rate (requests/second)")
-    error_rate_percent: float = Field(..., ge=0.0, le=100.0, description="Error rate percentage")
-    p95_latency_ms: float = Field(..., ge=0.0, description="P95 latency in milliseconds")
+    cpu_usage_percent: float = Field(
+        ..., ge=0.0, le=100.0, allow_inf_nan=False,
+        description="CPU usage percentage"
+    )
+    memory_usage_percent: float = Field(
+        ..., ge=0.0, le=100.0, allow_inf_nan=False,
+        description="Memory usage percentage"
+    )
+    request_rate: float = Field(
+        ..., ge=0.0, le=MAX_REQUEST_RATE, allow_inf_nan=False,
+        description="Request rate (requests/second; maximum 1e12)"
+    )
+    error_rate_percent: float = Field(
+        ..., ge=0.0, le=100.0, allow_inf_nan=False,
+        description="Error rate percentage"
+    )
+    p95_latency_ms: float = Field(
+        ..., ge=0.0, le=MAX_P95_LATENCY_MS, allow_inf_nan=False,
+        description="P95 latency in milliseconds (maximum 1e12)"
+    )
     
     @field_validator('timestamp')
     @classmethod

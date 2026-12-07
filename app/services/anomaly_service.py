@@ -8,7 +8,9 @@ Orchestrates the anomaly detection pipeline:
 4. Query historical anomalies
 """
 
-from typing import List, Optional
+from pathlib import Path
+from threading import RLock
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 from uuid import UUID
 from sqlalchemy.orm import Session
@@ -22,7 +24,7 @@ from app.ml.detectors.base_detector import BaseDetector
 from app.ml.detectors.rule_based import RuleBasedDetector
 from app.ml.detectors.isolation_forest import IsolationForestDetector
 from app.ml.model_loader import ModelLoader
-from app.core.exceptions import ModelNotFoundException
+
 from app.core.logging import get_logger
 from app.services.service_manager import ServiceManager
 from app.services.incident_service import IncidentService
@@ -30,6 +32,59 @@ from app.core.config import get_settings
 
 logger = get_logger(__name__)
 settings = get_settings()
+
+# Request-scoped AnomalyService instances share immutable loaded model versions.
+_ML_DETECTOR_CACHE: Dict[Tuple[str, str], Tuple[tuple, IsolationForestDetector]] = {}
+_ML_DETECTOR_CACHE_LOCK = RLock()
+
+
+def _model_fingerprint(model_path: Path) -> tuple:
+    artifact_stats = []
+    for artifact_name in ("metadata.json", "model.joblib", "scaler.joblib"):
+        artifact = model_path / artifact_name
+        stat = artifact.stat()
+        artifact_stats.append((artifact_name, stat.st_mtime_ns, stat.st_size))
+    return (str(model_path.resolve()), *artifact_stats)
+
+
+def _get_cached_ml_detector(
+    model_loader: ModelLoader,
+    service_id: str,
+    force_reload: bool = False,
+) -> Optional[IsolationForestDetector]:
+    cache_key = (str(model_loader.model_dir.resolve()), str(service_id))
+    with _ML_DETECTOR_CACHE_LOCK:
+        if force_reload:
+            _ML_DETECTOR_CACHE.pop(cache_key, None)
+
+        try:
+            model_path = model_loader.get_model_path_for_service(str(service_id))
+            if model_path is None:
+                _ML_DETECTOR_CACHE.pop(cache_key, None)
+                return None
+            fingerprint = _model_fingerprint(model_path)
+        except Exception:
+            logger.exception("Unable to resolve model for service %s", service_id)
+            _ML_DETECTOR_CACHE.pop(cache_key, None)
+            return None
+
+        cached = _ML_DETECTOR_CACHE.get(cache_key)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+
+        try:
+            detector = model_loader.load_isolation_forest(model_name=model_path.name)
+        except Exception:
+            logger.exception(
+                "Unable to load ML model for service %s from %s",
+                service_id,
+                model_path,
+            )
+            _ML_DETECTOR_CACHE.pop(cache_key, None)
+            return None
+
+        _ML_DETECTOR_CACHE[cache_key] = (fingerprint, detector)
+        return detector
 
 
 class AnomalyService:
@@ -56,17 +111,19 @@ class AnomalyService:
         self.rule_detector = RuleBasedDetector()
         self.ml_detector: Optional[IsolationForestDetector] = None
         
-        # Try to load ML model
-        self._load_ml_model()
-    
-    def _load_ml_model(self) -> None:
-        """Attempt to load the latest trained ML model."""
-        try:
-            self.ml_detector = self.model_loader.load_isolation_forest(use_latest=True)
-            logger.info("Successfully loaded ML detector")
-        except ModelNotFoundException:
-            logger.warning("No trained ML model found - using rule-based detector only")
-            self.ml_detector = None
+        self._ml_service_id: Optional[str] = None
+
+    def _load_ml_model(self, service_id: str) -> None:
+        """Load only a model trained for this telemetry service."""
+        self.ml_detector = _get_cached_ml_detector(self.model_loader, str(service_id))
+        self._ml_service_id = str(service_id) if self.ml_detector is not None else None
+        if self.ml_detector is None:
+            logger.info(
+                "No usable ML model for service %s; using the rule-based detector",
+                service_id,
+            )
+        else:
+            logger.info("Loaded ML detector for service %s", service_id)
     
     def detect_from_telemetry(
         self,
@@ -86,6 +143,10 @@ class AnomalyService:
         # Extract features
         features = self.feature_extractor.extract_from_telemetry(telemetry)
         
+        # Resolve ML lazily because the service ID is only known from telemetry.
+        if use_ml:
+            self._load_ml_model(str(telemetry.service_id))
+
         # Select detector
         detector = self._select_detector(use_ml)
         
@@ -232,6 +293,8 @@ class AnomalyService:
         Returns:
             int: Number of anomaly results
         """
+        self.service_manager.get_service_by_id(service_id)
+
         query = self.db.query(AnomalyResult).filter(
             AnomalyResult.service_id == service_id
         )
@@ -247,13 +310,29 @@ class AnomalyService:
         
         return query.count()
     
-    def get_detector_info(self) -> dict:
+    def get_detector_info(self, service_id: Optional[str] = None) -> dict:
         """
         Get information about available detectors.
         
         Returns:
             dict: Detector information
         """
+        if service_id is not None:
+            self._load_ml_model(str(service_id))
+
+        service_models = self.model_loader.list_service_models()
+        loaded_for_current_service = self.ml_detector is not None
+        available_for_any_service = any(model["available"] for model in service_models)
+        ml_info = {
+            "available": loaded_for_current_service or available_for_any_service,
+            "trained": loaded_for_current_service or available_for_any_service,
+            "name": self.ml_detector.get_name()
+            if self.ml_detector
+            else ("isolation_forest" if available_for_any_service else None),
+            "info": self.ml_detector.get_model_info() if self.ml_detector else None,
+            "service_id": self._ml_service_id,
+            "services": service_models,
+        }
         info = {
             "rule_based": {
                 "available": True,
@@ -261,17 +340,12 @@ class AnomalyService:
                 "name": self.rule_detector.get_name(),
                 "thresholds": self.rule_detector.get_thresholds()
             },
-            "ml_based": {
-                "available": self.ml_detector is not None,
-                "trained": self.ml_detector.is_trained() if self.ml_detector else False,
-                "name": self.ml_detector.get_name() if self.ml_detector else None,
-                "info": self.ml_detector.get_model_info() if self.ml_detector else None
-            }
+            "ml_based": ml_info
         }
         
         return info
     
-    def reload_ml_model(self) -> bool:
+    def reload_ml_model(self, service_id: Optional[str] = None) -> bool:
         """
         Reload the ML model from disk.
         
@@ -280,9 +354,32 @@ class AnomalyService:
         Returns:
             bool: True if model loaded successfully
         """
-        try:
-            self._load_ml_model()
-            return self.ml_detector is not None
-        except Exception as e:
-            logger.error(f"Failed to reload ML model: {e}")
-            return False
+        if service_id is not None:
+            detector = _get_cached_ml_detector(
+                self.model_loader, str(service_id), force_reload=True
+            )
+            self.ml_detector = detector
+            self._ml_service_id = str(service_id) if detector is not None else None
+            return detector is not None
+
+        model_dir_key = str(self.model_loader.model_dir.resolve())
+        with _ML_DETECTOR_CACHE_LOCK:
+            stale_keys = [
+                cache_key
+                for cache_key in _ML_DETECTOR_CACHE
+                if cache_key[0] == model_dir_key
+            ]
+            for cache_key in stale_keys:
+                _ML_DETECTOR_CACHE.pop(cache_key, None)
+
+        loaded_any = False
+        for known_service_id in self.model_loader.list_service_ids():
+            detector = _get_cached_ml_detector(
+                self.model_loader, known_service_id, force_reload=True
+            )
+            loaded_any = loaded_any or detector is not None
+
+        # There is no single selected service in a service-less reload request.
+        self.ml_detector = None
+        self._ml_service_id = None
+        return loaded_any
