@@ -11,6 +11,7 @@ import sys
 import argparse
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 from dotenv import load_dotenv
 
 # Resolve project-relative settings and imports independently of the caller's CWD.
@@ -39,7 +40,11 @@ logger = get_logger(__name__)
 settings = get_settings()
 
 
-def train_model(service_id: str, days: int = 7, contamination: float = None):
+def train_model(
+    service_id: str | UUID,
+    days: int = 7,
+    contamination: float | None = None,
+):
     """
     Train Isolation Forest model on historical telemetry.
     
@@ -48,6 +53,8 @@ def train_model(service_id: str, days: int = 7, contamination: float = None):
         days: Number of days of history to use for training
         contamination: Expected anomaly rate (uses config default if None)
     """
+    service_id = str(UUID(str(service_id)))
+
     logger.info("=" * 60)
     logger.info("FaultScope - Anomaly Detection Model Training")
     logger.info("=" * 60)
@@ -150,7 +157,7 @@ def main():
     
     parser.add_argument(
         "--service-id",
-        type=str,
+        type=UUID,
         required=True,
         help="Service UUID to train model for"
     )
@@ -173,8 +180,8 @@ def main():
     
     # Validate contamination
     if args.contamination is not None:
-        if not (0 < args.contamination < 0.5):
-            logger.error("Contamination must be between 0 and 0.5")
+        if not (0 < args.contamination <= 0.5):
+            logger.error("Contamination must be greater than 0 and at most 0.5")
             sys.exit(1)
     
     # Train model

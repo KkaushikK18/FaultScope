@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_database_session
+from app.api.dependencies import get_database_session, raise_if_database_unavailable
 from app.core.exceptions import IncidentNotFoundException
 from app.core.logging import get_logger
 from app.schemas.incident import (
@@ -49,6 +49,7 @@ def list_incidents(
     try:
         return IncidentService(db).list_incidents(params)
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error("Error listing incidents: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -74,6 +75,7 @@ def get_incident(
             detail=str(e),
         ) from e
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error("Error retrieving incident %s: %s", incident_id, e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -100,6 +102,7 @@ def update_incident(
             detail=str(e),
         ) from e
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error("Error updating incident %s: %s", incident_id, e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -4,10 +4,12 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.exc import OperationalError
 
 from app.core.exceptions import ServiceNotFoundException
 from app.core.telemetry_limits import MAX_P95_LATENCY_MS, MAX_REQUEST_RATE
-from app.schemas.telemetry import TelemetryRecordCreate
+from app.schemas.anomaly import AnomalyQueryParams
+from app.schemas.telemetry import TelemetryQueryParams, TelemetryRecordCreate
 from app.services.anomaly_service import AnomalyService
 from app.services.telemetry_service import TelemetryService
 
@@ -41,6 +43,41 @@ def test_telemetry_schema_rejects_non_finite_metrics(metric, value):
 
     with pytest.raises(ValidationError):
         TelemetryRecordCreate.model_validate(data)
+
+
+def test_explicit_null_source_is_rejected():
+    data = valid_telemetry_data()
+    data["source"] = None
+
+    with pytest.raises(ValidationError):
+        TelemetryRecordCreate.model_validate(data)
+
+
+def test_query_schemas_reject_timezone_naive_filters():
+    for schema in (TelemetryQueryParams, AnomalyQueryParams):
+        for field in ("start_time", "end_time"):
+            with pytest.raises(ValidationError, match="include a timezone offset"):
+                schema.model_validate({field: datetime(2025, 1, 1, 12, 0, 0)})
+
+
+def test_query_schemas_accept_timezone_aware_filters():
+    aware_time = datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    assert TelemetryQueryParams(start_time=aware_time).start_time == aware_time
+    assert AnomalyQueryParams(end_time=aware_time).end_time == aware_time
+
+
+def test_telemetry_database_failure_is_not_reclassified_as_invalid_input():
+    db = Mock()
+    db.flush.side_effect = OperationalError("INSERT", {}, OSError("connection lost"))
+    service = TelemetryService(db)
+    service.service_manager = Mock()
+    data = TelemetryRecordCreate.model_validate(valid_telemetry_data())
+
+    with pytest.raises(OperationalError):
+        service.ingest_telemetry(data)
+
+    db.rollback.assert_called_once()
 
 
 def test_telemetry_schema_allows_large_finite_values_within_contract():

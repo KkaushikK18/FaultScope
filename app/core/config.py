@@ -7,6 +7,7 @@ from functools import lru_cache
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -29,6 +30,7 @@ class Settings(BaseSettings):
     
     # Database
     DATABASE_URL: str
+    DATABASE_PASSWORD: str | None = None
     
     # ML Configuration
     MIN_TRAINING_SAMPLES: int = 100
@@ -50,6 +52,14 @@ class Settings(BaseSettings):
     SEVERITY_HIGH_SCORE: float = 0.75
     SEVERITY_MEDIUM_SCORE: float = 0.5
     
+    @property
+    def resolved_database_url(self) -> str:
+        """Build a properly escaped database URL when password is separate."""
+        url = make_url(self.DATABASE_URL)
+        if self.DATABASE_PASSWORD is not None:
+            url = url.set(password=self.DATABASE_PASSWORD)
+        return url.render_as_string(hide_password=False)
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return configured browser origins from a comma-separated setting."""

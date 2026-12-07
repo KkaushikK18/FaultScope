@@ -12,7 +12,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import joblib
 
@@ -39,6 +39,14 @@ class ModelLoader:
         logger.info("Model directory: %s", self.model_dir)
 
     @staticmethod
+    def _canonical_service_id(service_id: Any) -> str:
+        """Normalize valid UUID spellings to PostgreSQL's canonical form."""
+        try:
+            return str(UUID(str(service_id)))
+        except (AttributeError, TypeError, ValueError):
+            return str(service_id)
+
+    @staticmethod
     def _metadata_service_id(metadata: dict[str, Any]) -> str | None:
         training_metadata = metadata.get("training_metadata") or {}
         if not isinstance(training_metadata, dict):
@@ -46,10 +54,15 @@ class ModelLoader:
         service_id = training_metadata.get("service_id")
         if service_id is None:
             service_id = metadata.get("service_id")
-        return str(service_id) if service_id is not None else None
+        return (
+            ModelLoader._canonical_service_id(service_id)
+            if service_id is not None
+            else None
+        )
 
     def _service_pointer_path(self, model_name: str, service_id: str) -> Path:
-        digest = hashlib.sha256(str(service_id).encode("utf-8")).hexdigest()[:20]
+        canonical_service_id = self._canonical_service_id(service_id)
+        digest = hashlib.sha256(canonical_service_id.encode("utf-8")).hexdigest()[:20]
         return self.model_dir / f"{model_name}_service_{digest}_latest.json"
 
     def _latest_pointer_path(self, model_name: str) -> Path:
@@ -154,7 +167,12 @@ class ModelLoader:
             "model_info": detector.get_model_info(),
         }
         if metadata:
-            model_metadata["training_metadata"] = metadata
+            normalized_metadata = dict(metadata)
+            if normalized_metadata.get("service_id") is not None:
+                normalized_metadata["service_id"] = self._canonical_service_id(
+                    normalized_metadata["service_id"]
+                )
+            model_metadata["training_metadata"] = normalized_metadata
 
         metadata_file = model_path / "metadata.json"
         with metadata_file.open("w", encoding="utf-8") as file:
@@ -185,7 +203,7 @@ class ModelLoader:
 
     def get_model_path_for_service(self, service_id: str) -> Path | None:
         """Find the newest model whose training metadata matches this service."""
-        service_id = str(service_id)
+        service_id = self._canonical_service_id(service_id)
         pointer_path = self._service_pointer_path("isolation_forest", service_id)
         pointed_path = self._resolve_pointer(pointer_path)
         if pointed_path is not None:
@@ -251,7 +269,7 @@ class ModelLoader:
         )
 
     def list_service_ids(self) -> list:
-        """Return distinct service IDs represented by versioned artifacts."""
+        """Return distinct service IDs represented by saved artifacts."""
         service_ids = {
             model["service_id"]
             for model in self.list_models()
@@ -260,26 +278,30 @@ class ModelLoader:
         return sorted(service_ids)
 
     def list_service_models(self) -> list:
-        """Return a concise, per-service summary of readable model artifacts."""
+        """Summarize service models, including legacy artifacts, by loadability."""
         summaries = []
         seen_service_ids = set()
         for model in self.list_models():
             service_id = model.get("service_id")
-            if (
-                service_id is None
-                or service_id in seen_service_ids
-                or model["path"].endswith("_latest")
-            ):
+            if service_id is None or service_id in seen_service_ids:
                 continue
             seen_service_ids.add(service_id)
-            model_path = self.model_dir / model["path"]
+            try:
+                self.load_isolation_forest(service_id=service_id)
+                available = True
+            except Exception as exc:
+                logger.warning(
+                    "Unable to load model for service %s; reporting unavailable: %s",
+                    service_id,
+                    exc,
+                )
+                available = False
             summaries.append(
                 {
                     "service_id": service_id,
                     "model_name": model.get("model_name"),
                     "saved_at": model.get("saved_at"),
-                    "available": (model_path / "model.joblib").is_file()
-                    and (model_path / "scaler.joblib").is_file(),
+                    "available": available,
                 }
             )
         return summaries

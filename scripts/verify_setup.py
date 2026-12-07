@@ -35,11 +35,14 @@ def verify_config():
     print("\n🔍 Verifying configuration...")
     try:
         from app.core.config import get_settings
+        from sqlalchemy.engine import make_url
+
         settings = get_settings()
+        database_url = make_url(settings.resolved_database_url)
         
         print(f"  App Name: {settings.APP_NAME}")
         print(f"  Version: {settings.APP_VERSION}")
-        print(f"  Database URL: {settings.DATABASE_URL[:50]}...")
+        print(f"  Database Driver: {database_url.drivername}")
         print(f"  Min Training Samples: {settings.MIN_TRAINING_SAMPLES}")
         print(f"  Rule CPU Threshold: {settings.RULE_CPU_THRESHOLD}")
         print("✅ Configuration loaded successfully")

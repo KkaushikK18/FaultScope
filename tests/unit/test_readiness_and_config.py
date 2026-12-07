@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 
 from app import main
 from app.core.config import Settings
@@ -25,6 +26,20 @@ class FakeEngine:
 class UnavailableEngine:
     def connect(self):
         raise RuntimeError("database is down")
+
+
+def test_database_password_is_escaped_when_building_connection_url():
+    password = "p@ss:/word%"
+    settings = Settings(
+        DATABASE_URL="postgresql://faultscope@localhost/faultscope_db",
+        DATABASE_PASSWORD=password,
+    )
+
+    resolved_url = make_url(settings.resolved_database_url)
+
+    assert resolved_url.password == password
+    assert resolved_url.host == "localhost"
+    assert resolved_url.database == "faultscope_db"
 
 
 def test_cors_defaults_to_no_origins_and_no_credentials():

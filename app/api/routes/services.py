@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.schemas.service import ServiceCreate, ServiceUpdate, ServiceResponse
 from app.services.service_manager import ServiceManager
-from app.api.dependencies import get_database_session
+from app.api.dependencies import get_database_session, raise_if_database_unavailable
 from app.core.exceptions import (
     ServiceNotFoundException,
     ServiceAlreadyExistsException
@@ -58,6 +58,7 @@ def create_service(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Unexpected error creating service: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -92,6 +93,7 @@ def list_services(
         return services
         
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error listing services: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -125,6 +127,7 @@ def get_service(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error retrieving service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -163,6 +166,7 @@ def update_service(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error updating service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -201,6 +205,7 @@ def delete_service(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error deleting service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -251,6 +256,7 @@ def get_service_stats(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error retrieving service stats {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

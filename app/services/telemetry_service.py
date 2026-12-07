@@ -93,10 +93,10 @@ class TelemetryService:
             logger.info(f"Telemetry record {telemetry.id} created successfully")
             return telemetry
             
-        except Exception as e:
+        except Exception:
             self.db.rollback()
-            logger.error(f"Failed to persist telemetry: {e}")
-            raise InvalidTelemetryException(str(e))
+            logger.exception("Failed to persist telemetry")
+            raise
     
     def get_telemetry_by_id(self, telemetry_id: int) -> Optional[TelemetryRecord]:
         """

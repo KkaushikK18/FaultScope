@@ -225,11 +225,11 @@ Following the README setup could fail immediately, and users could expect a succ
 
 Documentation was checked against the current routes, Compose configuration, schemas, and service behavior. Compose configuration validation passed.
 
-## Findings from the post-fix re-audit (not fixed)
+## Findings from the post-fix re-audit (resolved)
 
-This was a read-only review; no application code was changed for the findings in this section. The preceding 75-test suite does not currently cover these cases.
+These findings were initially recorded as unresolved. All 11 have now been fixed; focused regression tests cover the behavioral findings. Detailed causes, impacts, remediations, and final validation are recorded at the end of this report.
 
-### 1. Database outages are not consistently returned as service-unavailable errors
+### 1. Database outages are not consistently returned as service-unavailable errors — Fixed
 
 **Severity: Medium | Confidence: High**
 
@@ -239,7 +239,7 @@ This was a read-only review; no application code was changed for the findings in
 
 **References:** `app/database/connection.py:57-61`, `app/api/dependencies.py:23-35`, `app/services/telemetry_service.py:86-99`, `app/api/routes/telemetry.py:92-103`, and the generic error handlers in the other routes.
 
-### 2. Uppercase but valid service UUIDs can make trained models undiscoverable
+### 2. Uppercase but valid service UUIDs can make trained models undiscoverable — Fixed
 
 **Severity: Medium | Confidence: High**
 
@@ -249,7 +249,7 @@ The training CLI accepts a UUID as an unnormalized string. That spelling is stor
 
 **References:** `scripts/train_anomaly_model.py:103-114`, `app/ml/model_loader.py:42-53`, and `app/ml/model_loader.py:186-204`.
 
-### 3. Explicit `source: null` passes request validation but violates the database schema
+### 3. Explicit `source: null` passes request validation but violates the database schema — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -259,7 +259,7 @@ The training CLI accepts a UUID as an unnormalized string. That spelling is stor
 
 **References:** `app/schemas/telemetry.py:66-70`, `app/database/models/telemetry.py:67-71`, `app/services/telemetry_service.py:74-99`.
 
-### 4. Time-range query filters accept timezone-naive timestamps
+### 4. Time-range query filters accept timezone-naive timestamps — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -269,7 +269,7 @@ Telemetry ingestion explicitly requires timezone-aware timestamps, but telemetry
 
 **References:** `app/api/routes/telemetry.py:137-161, 240-263`, `app/api/routes/anomalies.py:54-79, 124-148`, `app/schemas/telemetry.py:86-99`, and `app/schemas/anomaly.py:56-69`.
 
-### 5. Valid `random_state=0` is replaced by the default seed
+### 5. Valid `random_state=0` is replaced by the default seed — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -279,7 +279,7 @@ Telemetry ingestion explicitly requires timezone-aware timestamps, but telemetry
 
 **Reference:** `app/ml/detectors/isolation_forest.py:51-54`.
 
-### 6. Detector status can report an unusable/corrupt model as available
+### 6. Detector status can report an unusable/corrupt model as available — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -289,7 +289,7 @@ Telemetry ingestion explicitly requires timezone-aware timestamps, but telemetry
 
 **References:** `app/ml/model_loader.py:262-285`, `app/services/anomaly_service.py:323-335`.
 
-### 7. The training CLI rejects the supported contamination boundary
+### 7. The training CLI rejects the supported contamination boundary — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -299,7 +299,7 @@ The CLI help describes an upper bound of `0.5`, and scikit-learn accepts `contam
 
 **Reference:** `scripts/train_anomaly_model.py:165-178`.
 
-### 8. Compose comment names the wrong password override variable
+### 8. Compose comment names the wrong password override variable — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -307,7 +307,7 @@ The CLI help describes an upper bound of `0.5`, and scikit-learn accepts `contam
 
 **Effect:** the comment can lead to a false assumption that the database password was changed.
 
-### 9. Compose password interpolation requires URL-safe characters
+### 9. Compose password interpolation requires URL-safe characters — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -315,7 +315,7 @@ Compose interpolates `FAULTSCOPE_POSTGRES_PASSWORD` directly into a PostgreSQL U
 
 **Reference:** `docker-compose.yml:29`.
 
-### 10. Setup verification prints part of the database URL
+### 10. Setup verification prints part of the database URL — Fixed
 
 **Severity: Low | Confidence: High**
 
@@ -323,7 +323,7 @@ Compose interpolates `FAULTSCOPE_POSTGRES_PASSWORD` directly into a PostgreSQL U
 
 **Effect:** running a diagnostic script can leak database credentials even though the environment file itself is not displayed.
 
-### 11. Startup migration can race if multiple API instances initialize the same database
+### 11. Startup migration can race if multiple API instances initialize the same database — Fixed
 
 **Severity: Deployment risk | Confidence: Medium**
 
@@ -346,10 +346,132 @@ These additional findings are either later hardening work or explicitly outside 
 - `docker compose config --quiet` passed.
 - `python -m compileall -q app migrations scripts tests` passed.
 - Docker API image build passed.
-- Full Docker-backed test suite: **75 passed**, with one existing Pydantic warning that `model_name` conflicts with the protected `model_` namespace.
+- Before the final re-audit remediation, the Docker-backed suite had **75 passed**, with one existing Pydantic warning that `model_name` conflicts with the protected `model_` namespace.
 - Fresh isolated database migration reached `0001_current_schema`.
 - Existing persistent PostgreSQL schema passed complete legacy-schema validation and Alembic adoption. The PostgreSQL volume and application rows were not reset or deleted.
 - Compose API and PostgreSQL containers reached healthy status; readiness and liveness endpoints returned the expected responses.
 - After validation, both Compose containers were stopped with `docker compose stop`; the named database volume was preserved. The temporary `faultscope_test` and `faultscope_migration_test` databases were dropped.
 - The follow-up audit used disposable Docker one-off checks to confirm the newly listed input, UUID, random-seed, model-status, and URL-parsing edge cases; it did not start Compose services or change database contents.
 - Private environment files and serialized model binaries were not inspected.
+
+## Final re-audit remediation (2026-12-07)
+
+The following changes close every finding listed in the post-fix re-audit above. The report records both the cause and the effect so the issue history remains useful after the code changes.
+
+### 1. Database outages now return HTTP 503
+
+**Cause:** SQLAlchemy sessions connect lazily, and route-level catch-all handlers translated database failures into generic 500 responses. Telemetry persistence also caught every exception and wrapped it as `InvalidTelemetryException`, making a connection outage look like invalid client input (400).
+
+**Impact:** clients could not reliably distinguish infrastructure failures from bad requests or use retry behavior appropriately.
+
+**Fix:** `get_database_session` now forces connection acquisition before route execution, where connection failures are returned as 503. A shared classifier recognizes SQLAlchemy operational/interface/disconnection/pool-timeout failures and invalidated DBAPI connections; route handlers use it before their generic 500 fallback, including telemetry detection/persistence paths. `TelemetryService` now rolls back and re-raises persistence exceptions instead of misclassifying them as invalid telemetry.
+
+**Regression coverage:** tests cover lazy connection failure, failures during route queries, and telemetry persistence failures. Existing 404/400/409 route exceptions remain unchanged.
+
+### 2. Service UUIDs are canonicalized for model artifacts
+
+**Cause:** uppercase UUID text supplied to the training script was persisted and hashed differently from the lowercase UUID returned by PostgreSQL at inference time.
+
+**Impact:** training could succeed while inference failed to discover the model and silently fell back to the rule-based detector.
+
+**Fix:** the training CLI parses UUIDs and stores their canonical representation. `ModelLoader` canonicalizes metadata, service-pointer hashes, service lookup, and model listings, so equivalent UUID spellings resolve to the same artifact.
+
+**Regression coverage:** a model saved using an uppercase UUID is discoverable and loadable through both spellings, and its metadata contains the canonical UUID.
+
+### 3. Explicit null telemetry sources are rejected at the API boundary
+
+**Cause:** `source` was optional in the request schema even though the PostgreSQL column is non-nullable; omission used the default but explicit JSON `null` reached the database.
+
+**Impact:** equivalent missing-source requests had inconsistent outcomes, and the null case failed during persistence rather than validation.
+
+**Fix:** `TelemetryRecordCreate.source` is now a non-nullable `str` with the existing `"api"` default. An explicit null is rejected by Pydantic before any database write.
+
+**Regression coverage:** schema validation rejects `source: null` while the default remains available when the field is omitted.
+
+### 4. Telemetry and anomaly filters require timezone-aware timestamps
+
+**Cause:** query routes accepted ISO timestamps without offsets, while persisted timestamps are timezone-aware. PostgreSQL therefore interpreted the same filter relative to its session timezone.
+
+**Impact:** time-range results could vary between deployments.
+
+**Fix:** both route parameter types use Pydantic `AwareDatetime`, and both query schemas also validate offsets for callers outside the HTTP routes. Naive filters now receive normal request-validation errors (422) and cannot reach the database comparison.
+
+**Regression coverage:** direct schema tests reject naive start/end filters and accept aware timestamps; API tests verify rejection for telemetry and anomaly queries.
+
+### 5. Isolation Forest preserves `random_state=0`
+
+**Cause:** detector defaults used truthiness (`value or default`), treating the valid seed zero as absent.
+
+**Impact:** requested reproducible training could silently use a different seed.
+
+**Fix:** contamination, estimator count, and random-state defaults now apply only when their values are `None`.
+
+**Regression coverage:** the detector retains an explicitly supplied zero seed.
+
+### 6. Detector availability reflects successful artifact loading
+
+**Cause:** status previously checked only whether two artifact filenames existed.
+
+**Impact:** corrupt or incompatible serialized model files could be advertised as available even though inference would fall back to rules.
+
+**Fix:** per-service status now attempts the same model-loading path used by inference and reports unavailable on any load failure. This check includes legacy `*_latest` model directories as well as versioned artifacts.
+
+**Regression coverage:** corrupt artifacts report unavailable; valid legacy artifacts remain loadable and report available.
+
+### 7. The CLI accepts the supported contamination maximum
+
+**Cause:** validation used a strict upper bound (`< 0.5`) despite the documented and scikit-learn-supported maximum of `0.5`.
+
+**Impact:** callers could not use a valid documented configuration.
+
+**Fix:** the CLI accepts values satisfying `0 < contamination <= 0.5`.
+
+**Regression coverage:** invoking the CLI with `--contamination 0.5` reaches the training call.
+
+### 8. Compose documents the actual password override
+
+**Cause:** the comment referred to `POSTGRES_PASSWORD`, while Compose interpolation uses `FAULTSCOPE_POSTGRES_PASSWORD`.
+
+**Impact:** users following only the comment could believe they had overridden the password when the fallback remained active.
+
+**Fix:** the comment now names `FAULTSCOPE_POSTGRES_PASSWORD`, matching the variable used by both services.
+
+### 9. Compose safely supports reserved characters in passwords
+
+**Cause:** Compose interpolated the password directly into a URL, where characters such as `@`, `:`, `/`, and `%` have URL syntax.
+
+**Impact:** valid database passwords could be parsed as a different host or credential.
+
+**Fix:** Compose now passes a URL without an embedded password and supplies `DATABASE_PASSWORD` separately. `Settings.resolved_database_url` builds the SQLAlchemy URL with its URL API, which escapes the password correctly. The README documents this behavior and the existing-volume password caveat.
+
+**Regression coverage:** a password containing reserved URL characters round-trips through the resolved URL with the correct host and database.
+
+### 10. Setup verification no longer prints connection strings
+
+**Cause:** `verify_setup.py` printed a prefix of `DATABASE_URL`, which commonly includes the username and password.
+
+**Impact:** diagnostic output could disclose credentials in terminal history or shared logs.
+
+**Fix:** the script reports only the database driver, never the URL, host, username, or password.
+
+**Regression coverage:** captured verification output is checked to ensure a test credential is absent.
+
+### 11. Startup migrations are serialized across API instances
+
+**Cause:** concurrent instances could read the same Alembic state and attempt the same migration or schema adoption simultaneously.
+
+**Impact:** scaled startup against a fresh or legacy database could race on DDL or revision stamping.
+
+**Fix:** `init_db()` acquires a transaction-scoped PostgreSQL advisory lock before reading migration state and holds it through Alembic stamping/upgrading on the same transaction.
+
+**Regression coverage:** a unit test verifies the lock is acquired before Alembic upgrade. Two concurrent Docker startup-migration invocations against a disposable PostgreSQL database completed and left the database at `0001_current_schema`.
+
+### Final validation
+
+- `docker compose config --quiet` passed.
+- `python -m compileall -q app migrations scripts tests` passed.
+- Docker-backed unit tests: **87 passed**, with one existing Pydantic warning about the protected `model_` namespace.
+- Full Docker-backed suite, including the PostgreSQL integration test against a disposable PostgreSQL container: **89 passed**, with the same existing warning.
+- Two concurrent `init_db()` runs against an isolated temporary database completed; Alembic reported `0001_current_schema` afterward.
+- The temporary PostgreSQL container was stopped and removed. The existing FaultScope API/PostgreSQL Compose containers remained stopped, and the named PostgreSQL volume was preserved. No `docker compose down -v` command was run.
+- `.env` and `.env.example` contents were not inspected.

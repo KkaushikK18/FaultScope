@@ -63,7 +63,7 @@ class TelemetryRecordCreate(TelemetryRecordBase):
     
     Includes optional fields for tracking telemetry source and additional labels.
     """
-    source: Optional[str] = Field(
+    source: str = Field(
         default="api",
         max_length=50,
         description="Telemetry source (e.g., 'prometheus', 'api', 'custom')"
@@ -108,3 +108,10 @@ class TelemetryQueryParams(BaseModel):
         ge=0,
         description="Number of records to skip"
     )
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def validate_filter_timezone(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Time filters must include a timezone offset")
+        return value

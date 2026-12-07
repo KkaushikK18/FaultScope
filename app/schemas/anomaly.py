@@ -8,7 +8,7 @@ anomaly detectors.
 from datetime import datetime
 from typing import Optional, Dict, Any
 from uuid import UUID
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
 class AnomalyResultBase(BaseModel):
@@ -82,3 +82,10 @@ class AnomalyQueryParams(BaseModel):
         ge=0,
         description="Number of records to skip"
     )
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def validate_filter_timezone(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Time filters must include a timezone offset")
+        return value

@@ -37,6 +37,24 @@ def _save_service_model(
     )
 
 
+def test_detector_preserves_zero_random_state():
+    assert IsolationForestDetector(random_state=0).random_state == 0
+
+
+def test_service_uuid_spellings_are_canonicalized_for_metadata_and_lookup(tmp_path):
+    loader = ModelLoader(str(tmp_path))
+    canonical_id = str(uuid4())
+    uppercase_id = canonical_id.upper()
+
+    model_path = Path(_save_service_model(loader, uppercase_id, 23))
+    metadata = json.loads((model_path / "metadata.json").read_text(encoding="utf-8"))
+
+    assert metadata["training_metadata"]["service_id"] == canonical_id
+    assert loader.get_model_path_for_service(uppercase_id) == model_path
+    assert loader.get_model_path_for_service(canonical_id) == model_path
+    assert loader.load_isolation_forest(service_id=uppercase_id).random_state == 23
+
+
 def test_service_load_uses_matching_version_not_global_latest(tmp_path):
     loader = ModelLoader(str(tmp_path))
     first_service = str(uuid4())
@@ -71,6 +89,7 @@ def test_publication_uses_atomic_pointer_and_reads_legacy_latest_directory(tmp_p
     legacy_service_path = legacy_loader.get_model_path_for_service(service_id)
     assert legacy_service_path is not None
     assert legacy_service_path.name == "isolation_forest_latest"
+    assert legacy_loader.list_service_models()[0]["available"] is True
 
 
 def test_relative_model_directory_is_resolved_from_repository_root(tmp_path, monkeypatch):
@@ -145,6 +164,20 @@ def test_missing_or_corrupt_service_artifact_falls_back_to_rules(tmp_path, monke
     service._load_ml_model(valid_service_id)
     assert service.ml_detector is None
     assert service._select_detector(use_ml=True) is service.rule_detector
+
+
+def test_detector_info_marks_corrupt_artifact_unavailable(tmp_path, monkeypatch):
+    loader = ModelLoader(str(tmp_path))
+    service_id = str(uuid4())
+    model_path = Path(_save_service_model(loader, service_id, 41))
+    (model_path / "model.joblib").write_bytes(b"corrupt artifact")
+    monkeypatch.setattr(anomaly_service_module, "ModelLoader", lambda: loader)
+
+    info = AnomalyService(db=cast(Session, None)).get_detector_info()
+
+    assert info["ml_based"]["available"] is False
+    assert info["ml_based"]["trained"] is False
+    assert info["ml_based"]["services"][0]["available"] is False
 
 
 def test_detector_info_reports_service_scoped_models(tmp_path, monkeypatch):

@@ -18,6 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     inspect,
+    text,
 )
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import Session, sessionmaker
@@ -29,7 +30,7 @@ settings = get_settings()
 # Create database engine
 # echo=True would log all SQL queries (useful for debugging)
 engine = create_engine(
-    settings.DATABASE_URL,
+    settings.resolved_database_url,
     echo=settings.DEBUG,
     pool_pre_ping=True,  # Verify connections before using them
 )
@@ -240,6 +241,8 @@ def init_db() -> None:
 
     config = Config(str(_ALEMBIC_CONFIG))
     with engine.begin() as connection:
+        # Serialize startup migration checks and DDL across API instances.
+        connection.execute(text("SELECT pg_advisory_xact_lock(734820296101)"))
         migration_context = MigrationContext.configure(connection)
         current_heads = migration_context.get_current_heads()
 

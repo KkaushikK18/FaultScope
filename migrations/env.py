@@ -14,7 +14,7 @@ target_metadata = Base.metadata
 def run_migrations_offline() -> None:
     """Run migrations without opening a database connection."""
     context.configure(
-        url=get_settings().DATABASE_URL,
+        url=get_settings().resolved_database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -41,7 +41,7 @@ def run_migrations_online() -> None:
         _run_migrations(connection)
         return
 
-    engine = create_engine(get_settings().DATABASE_URL, pool_pre_ping=True)
+    engine = create_engine(get_settings().resolved_database_url, pool_pre_ping=True)
     try:
         with engine.connect() as connection:
             _run_migrations(connection)

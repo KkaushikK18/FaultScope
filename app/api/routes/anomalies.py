@@ -8,11 +8,12 @@ and detector information.
 from typing import List
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from app.schemas.anomaly import AnomalyResultResponse, AnomalyQueryParams
 from app.services.anomaly_service import AnomalyService
-from app.api.dependencies import get_database_session
+from app.api.dependencies import get_database_session, raise_if_database_unavailable
 from app.core.exceptions import ServiceNotFoundException
 from app.core.logging import get_logger
 
@@ -32,8 +33,12 @@ router = APIRouter(
 )
 def query_anomalies(
     service_id: UUID,
-    start_time: str = Query(None, description="Start time (ISO 8601)"),
-    end_time: str = Query(None, description="End time (ISO 8601)"),
+    start_time: AwareDatetime | None = Query(
+        None, description="Start time (timezone-aware ISO 8601 format)"
+    ),
+    end_time: AwareDatetime | None = Query(
+        None, description="End time (timezone-aware ISO 8601 format)"
+    ),
     anomalies_only: bool = Query(True, description="Return only detected anomalies"),
     limit: int = Query(100, ge=1, le=1000, description="Maximum records"),
     offset: int = Query(0, ge=0, description="Records to skip"),
@@ -45,34 +50,9 @@ def query_anomalies(
     Returns historical anomaly detection results with optional time-range filtering.
     """
     try:
-        from datetime import datetime
-        
-        # Parse time parameters
-        parsed_start = None
-        parsed_end = None
-        
-        if start_time:
-            try:
-                parsed_start = datetime.fromisoformat(start_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid start_time format"
-                )
-        
-        if end_time:
-            try:
-                parsed_end = datetime.fromisoformat(end_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid end_time format"
-                )
-        
-        # Create query params
         params = AnomalyQueryParams(
-            start_time=parsed_start,
-            end_time=parsed_end,
+            start_time=start_time,
+            end_time=end_time,
             anomalies_only=anomalies_only,
             limit=limit,
             offset=offset
@@ -90,6 +70,7 @@ def query_anomalies(
     except HTTPException:
         raise
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error querying anomalies: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -104,8 +85,12 @@ def query_anomalies(
 )
 def count_anomalies(
     service_id: UUID,
-    start_time: str = Query(None, description="Start time (ISO 8601)"),
-    end_time: str = Query(None, description="End time (ISO 8601)"),
+    start_time: AwareDatetime | None = Query(
+        None, description="Start time (timezone-aware ISO 8601 format)"
+    ),
+    end_time: AwareDatetime | None = Query(
+        None, description="End time (timezone-aware ISO 8601 format)"
+    ),
     anomalies_only: bool = Query(True, description="Count only detected anomalies"),
     db: Session = Depends(get_database_session)
 ):
@@ -115,35 +100,11 @@ def count_anomalies(
     Returns the count of anomaly detection results with optional filtering.
     """
     try:
-        from datetime import datetime
-        
-        # Parse time parameters
-        parsed_start = None
-        parsed_end = None
-        
-        if start_time:
-            try:
-                parsed_start = datetime.fromisoformat(start_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid start_time format"
-                )
-        
-        if end_time:
-            try:
-                parsed_end = datetime.fromisoformat(end_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid end_time format"
-                )
-        
         service = AnomalyService(db)
         count = service.count_anomalies(
             service_id,
-            start_time=parsed_start,
-            end_time=parsed_end,
+            start_time=start_time,
+            end_time=end_time,
             anomalies_only=anomalies_only
         )
         
@@ -163,6 +124,7 @@ def count_anomalies(
     except HTTPException:
         raise
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error counting anomalies: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -189,6 +151,7 @@ def get_detector_info(db: Session = Depends(get_database_session)):
         return info
         
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error getting detector info: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -225,6 +188,7 @@ def reload_ml_detector(db: Session = Depends(get_database_session)):
             }
         
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error reloading ML detector: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

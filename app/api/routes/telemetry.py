@@ -7,6 +7,7 @@ Provides REST endpoints for ingesting telemetry and querying historical data.
 from typing import List
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from app.schemas.telemetry import (
@@ -15,7 +16,7 @@ from app.schemas.telemetry import (
     TelemetryQueryParams
 )
 from app.services.telemetry_service import TelemetryService
-from app.api.dependencies import get_database_session
+from app.api.dependencies import get_database_session, raise_if_database_unavailable
 from app.core.exceptions import (
     ServiceNotFoundException,
     InvalidTelemetryException
@@ -73,6 +74,7 @@ def ingest_telemetry(
             raise
         except Exception as anomaly_error:
             db.rollback()
+            raise_if_database_unavailable(anomaly_error)
             logger.exception(
                 "Anomaly/incident processing failed for telemetry record %s; transaction rolled back",
                 telemetry_record.id,
@@ -97,6 +99,7 @@ def ingest_telemetry(
     except HTTPException:
         raise
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Unexpected error ingesting telemetry: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -112,8 +115,12 @@ def ingest_telemetry(
 )
 def query_telemetry(
     service_id: UUID,
-    start_time: str = Query(None, description="Start time (ISO 8601 format)"),
-    end_time: str = Query(None, description="End time (ISO 8601 format)"),
+    start_time: AwareDatetime | None = Query(
+        None, description="Start time (timezone-aware ISO 8601 format)"
+    ),
+    end_time: AwareDatetime | None = Query(
+        None, description="End time (timezone-aware ISO 8601 format)"
+    ),
     limit: int = Query(100, ge=1, le=1000, description="Maximum number of records"),
     offset: int = Query(0, ge=0, description="Number of records to skip"),
     db: Session = Depends(get_database_session)
@@ -128,34 +135,9 @@ def query_telemetry(
     Results are ordered by timestamp (most recent first).
     """
     try:
-        from datetime import datetime
-        
-        # Parse time parameters
-        parsed_start = None
-        parsed_end = None
-        
-        if start_time:
-            try:
-                parsed_start = datetime.fromisoformat(start_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid start_time format. Use ISO 8601 format."
-                )
-        
-        if end_time:
-            try:
-                parsed_end = datetime.fromisoformat(end_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid end_time format. Use ISO 8601 format."
-                )
-        
-        # Create query params
         params = TelemetryQueryParams(
-            start_time=parsed_start,
-            end_time=parsed_end,
+            start_time=start_time,
+            end_time=end_time,
             limit=limit,
             offset=offset
         )
@@ -172,6 +154,7 @@ def query_telemetry(
     except HTTPException:
         raise
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error querying telemetry for service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -207,6 +190,7 @@ def get_latest_telemetry(
             detail=str(e)
         )
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error retrieving latest telemetry for service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -221,8 +205,12 @@ def get_latest_telemetry(
 )
 def count_telemetry(
     service_id: UUID,
-    start_time: str = Query(None, description="Start time (ISO 8601 format)"),
-    end_time: str = Query(None, description="End time (ISO 8601 format)"),
+    start_time: AwareDatetime | None = Query(
+        None, description="Start time (timezone-aware ISO 8601 format)"
+    ),
+    end_time: AwareDatetime | None = Query(
+        None, description="End time (timezone-aware ISO 8601 format)"
+    ),
     db: Session = Depends(get_database_session)
 ):
     """
@@ -231,35 +219,11 @@ def count_telemetry(
     Optionally filter by time range.
     """
     try:
-        from datetime import datetime
-        
-        # Parse time parameters
-        parsed_start = None
-        parsed_end = None
-        
-        if start_time:
-            try:
-                parsed_start = datetime.fromisoformat(start_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid start_time format. Use ISO 8601 format."
-                )
-        
-        if end_time:
-            try:
-                parsed_end = datetime.fromisoformat(end_time)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid end_time format. Use ISO 8601 format."
-                )
-        
         service = TelemetryService(db)
         count = service.count_telemetry(
             service_id,
-            start_time=parsed_start,
-            end_time=parsed_end
+            start_time=start_time,
+            end_time=end_time
         )
         
         return {
@@ -277,6 +241,7 @@ def count_telemetry(
     except HTTPException:
         raise
     except Exception as e:
+        raise_if_database_unavailable(e)
         logger.error(f"Error counting telemetry for service {service_id}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

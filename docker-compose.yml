@@ -4,7 +4,7 @@ services:
     container_name: faultscope-postgres
     environment:
       POSTGRES_USER: faultscope
-      # Local-development fallback only; override with POSTGRES_PASSWORD in .env.
+      # Local-development fallback only; override with FAULTSCOPE_POSTGRES_PASSWORD.
       POSTGRES_PASSWORD: "${FAULTSCOPE_POSTGRES_PASSWORD:-faultscope_password}"
       POSTGRES_DB: faultscope_db
     ports:
@@ -26,7 +26,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgresql://faultscope:${FAULTSCOPE_POSTGRES_PASSWORD:-faultscope_password}@postgres:5432/faultscope_db"
+      DATABASE_URL: "postgresql://faultscope@postgres:5432/faultscope_db"
+      DATABASE_PASSWORD: "${FAULTSCOPE_POSTGRES_PASSWORD:-faultscope_password}"
       DEBUG: "${DEBUG:-false}"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
       CORS_ORIGINS: "${CORS_ORIGINS:-}"

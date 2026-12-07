@@ -49,9 +49,21 @@ class IsolationForestDetector(BaseDetector):
         super().__init__(name)
         
         # Use config defaults if not provided
-        self.contamination = contamination or settings.ISOLATION_FOREST_CONTAMINATION
-        self.n_estimators = n_estimators or settings.ISOLATION_FOREST_N_ESTIMATORS
-        self.random_state = random_state or settings.ISOLATION_FOREST_RANDOM_STATE
+        self.contamination = (
+            contamination
+            if contamination is not None
+            else settings.ISOLATION_FOREST_CONTAMINATION
+        )
+        self.n_estimators = (
+            n_estimators
+            if n_estimators is not None
+            else settings.ISOLATION_FOREST_N_ESTIMATORS
+        )
+        self.random_state = (
+            random_state
+            if random_state is not None
+            else settings.ISOLATION_FOREST_RANDOM_STATE
+        )
         
         # Initialize model and scaler
         self.model: Optional[IsolationForest] = None
