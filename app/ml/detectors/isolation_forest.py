@@ -22,13 +22,13 @@ settings = get_settings()
 class IsolationForestDetector(BaseDetector):
     """
     Isolation Forest anomaly detector.
-    
-    Key concepts:
-    - Isolation Forest doesn't produce probability scores
-    - decision_function() returns anomaly scores (lower = more anomalous)
-    - We normalize scores to [0, 1] where higher = more anomalous
-    - Uses StandardScaler for feature normalization
+
+    Isolation Forest's decision function is not a probability. FaultScope maps
+    it through a fixed logistic transform centered at the model decision boundary
+    so scores remain comparable for new observations outside the training range.
     """
+
+    SCORE_NORMALIZATION_SCALE = 0.1
     
     def __init__(
         self,
@@ -64,12 +64,16 @@ class IsolationForestDetector(BaseDetector):
             if random_state is not None
             else settings.ISOLATION_FOREST_RANDOM_STATE
         )
+        if not (0 < self.contamination <= 0.5):
+            raise ValueError("contamination must be greater than 0 and at most 0.5")
+        if self.n_estimators < 1:
+            raise ValueError("n_estimators must be a positive integer")
         
         # Initialize model and scaler
         self.model: Optional[IsolationForest] = None
         self.scaler: Optional[StandardScaler] = None
         
-        # Track training statistics for score normalization
+        # Keep the training score range for diagnostics/model metadata.
         self.score_min: Optional[float] = None
         self.score_max: Optional[float] = None
         
@@ -78,6 +82,24 @@ class IsolationForestDetector(BaseDetector):
             f"n_estimators={self.n_estimators}, random_state={self.random_state}"
         )
     
+    @staticmethod
+    def _as_feature_matrix(features: np.ndarray, *, allow_single: bool) -> np.ndarray:
+        """Coerce and validate the fixed v0.1 five-feature input contract."""
+        try:
+            matrix = np.asarray(features, dtype=np.float64)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError("Features must be finite numeric values") from exc
+
+        if matrix.ndim == 1:
+            if not allow_single:
+                raise ValueError("Training features must be a two-dimensional matrix")
+            matrix = matrix.reshape(1, -1)
+        if matrix.ndim != 2 or matrix.shape[1] != 5 or matrix.shape[0] == 0:
+            raise ValueError("Features must have shape (n_samples, 5) with at least one row")
+        if not np.isfinite(matrix).all():
+            raise ValueError("Features must be finite numeric values")
+        return matrix
+
     def train(self, features: np.ndarray) -> Dict[str, Any]:
         """
         Train the Isolation Forest model.
@@ -88,6 +110,10 @@ class IsolationForestDetector(BaseDetector):
         Returns:
             Dict with training statistics
         """
+        features = self._as_feature_matrix(features, allow_single=False)
+        if features.shape[0] < 2:
+            raise ValueError("Isolation Forest training requires at least two samples")
+
         logger.info(f"Training {self.name} on {features.shape[0]} samples...")
         
         # Initialize scaler and normalize features
@@ -139,10 +165,8 @@ class IsolationForestDetector(BaseDetector):
         """
         if not self.is_trained():
             raise ModelNotFoundException(self.name)
-        
-        # Handle single sample
-        if features.ndim == 1:
-            features = features.reshape(1, -1)
+
+        features = self._as_feature_matrix(features, allow_single=True)
         
         # Scale features
         features_scaled = self.scaler.transform(features)
@@ -204,15 +228,12 @@ class IsolationForestDetector(BaseDetector):
     
     def _normalize_score(self, raw_score: float) -> float:
         """
-        Normalize Isolation Forest score to [0, 1].
-        
-        Isolation Forest decision_function():
-        - Lower (more negative) values = more anomalous
-        - Higher (more positive) values = more normal
-        
-        Our normalized score:
-        - 0.0 = completely normal
-        - 1.0 = highly anomalous
+        Map the decision function to a relative [0, 1] anomaly indicator.
+
+        The logistic transform is centered at the Isolation Forest decision
+        boundary (raw score 0): negative values move above 0.5 and positive
+        values below 0.5. A fixed scale prevents min/max clipping against the
+        training window, and this output is not a calibrated probability.
         
         Args:
             raw_score: Raw Isolation Forest decision function output
@@ -220,20 +241,15 @@ class IsolationForestDetector(BaseDetector):
         Returns:
             float: Normalized score in [0, 1]
         """
-        if self.score_min is None or self.score_max is None:
-            # Fallback if statistics not available
-            return 0.5
-        
-        # Invert: make lower scores → higher normalized values
-        # Then scale to [0, 1]
-        if self.score_max == self.score_min:
-            return 0.5
-        
-        # Map: [score_max, score_min] → [0, 1]
-        normalized = (self.score_max - raw_score) / (self.score_max - self.score_min)
-        
-        # Clamp to [0, 1]
-        return float(np.clip(normalized, 0.0, 1.0))
+        if not np.isfinite(raw_score):
+            raise ValueError("Isolation Forest decision score must be finite")
+
+        scaled_score = np.clip(
+            raw_score / self.SCORE_NORMALIZATION_SCALE,
+            -60.0,
+            60.0,
+        )
+        return float(1.0 / (1.0 + np.exp(scaled_score)))
     
     def is_trained(self) -> bool:
         """
@@ -260,5 +276,7 @@ class IsolationForestDetector(BaseDetector):
             "n_estimators": self.n_estimators,
             "random_state": self.random_state,
             "score_range": (self.score_min, self.score_max),
+            "score_normalization": "logistic_decision_function_v1",
+            "score_normalization_scale": self.SCORE_NORMALIZATION_SCALE,
             "n_features": self.model.n_features_in_
         }

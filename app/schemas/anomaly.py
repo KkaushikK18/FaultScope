@@ -17,6 +17,8 @@ class AnomalyResultBase(BaseModel):
     
     All detectors (rule-based and ML-based) must produce this format.
     """
+    model_config = ConfigDict(protected_namespaces=())
+
     service_id: UUID = Field(..., description="Service identifier")
     timestamp: datetime = Field(..., description="Timestamp of the anomaly check")
     is_anomaly: bool = Field(..., description="Whether an anomaly was detected")

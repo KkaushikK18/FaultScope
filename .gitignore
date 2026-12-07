@@ -57,6 +57,8 @@ logs/
 .DS_Store
 Thumbs.db
 
-*.md 
+*.md
 *.ps1
+!README.md
 !problems.md
+!PHASE_1.md

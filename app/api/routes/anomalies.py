@@ -137,7 +137,12 @@ def count_anomalies(
     summary="Get detector information",
     description="Get information about available anomaly detectors"
 )
-def get_detector_info(db: Session = Depends(get_database_session)):
+def get_detector_info(
+    service_id: UUID | None = Query(
+        None, description="Optionally inspect the model for one service"
+    ),
+    db: Session = Depends(get_database_session),
+):
     """
     Get detector information.
     
@@ -147,7 +152,9 @@ def get_detector_info(db: Session = Depends(get_database_session)):
     """
     try:
         service = AnomalyService(db)
-        info = service.get_detector_info()
+        info = service.get_detector_info(
+            service_id=str(service_id) if service_id is not None else None
+        )
         return info
         
     except Exception as e:
@@ -164,7 +171,12 @@ def get_detector_info(db: Session = Depends(get_database_session)):
     summary="Reload ML detector",
     description="Reload the ML model from disk (useful after training)"
 )
-def reload_ml_detector(db: Session = Depends(get_database_session)):
+def reload_ml_detector(
+    service_id: UUID | None = Query(
+        None, description="Optionally reload the model for one service"
+    ),
+    db: Session = Depends(get_database_session),
+):
     """
     Reload ML detector.
     
@@ -173,13 +185,14 @@ def reload_ml_detector(db: Session = Depends(get_database_session)):
     """
     try:
         service = AnomalyService(db)
-        success = service.reload_ml_model()
+        service_id_value = str(service_id) if service_id is not None else None
+        success = service.reload_ml_model(service_id=service_id_value)
         
         if success:
             return {
                 "status": "success",
                 "message": "ML detector reloaded successfully",
-                "detector_info": service.get_detector_info()
+                "detector_info": service.get_detector_info(service_id=service_id_value)
             }
         else:
             return {

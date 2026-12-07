@@ -1,0 +1,9 @@
+{
+  "queries": {
+    "cpu_usage_percent": "REPLACE_WITH_PROMQL_FOR_CPU_PERCENT{service_name=\"{service_name}\"}",
+    "memory_usage_percent": "REPLACE_WITH_PROMQL_FOR_MEMORY_PERCENT{service_name=\"{service_name}\"}",
+    "request_rate": "REPLACE_WITH_PROMQL_FOR_REQUESTS_PER_SECOND{service_name=\"{service_name}\"}",
+    "error_rate_percent": "REPLACE_WITH_PROMQL_FOR_ERROR_PERCENT{service_name=\"{service_name}\"}",
+    "p95_latency_ms": "REPLACE_WITH_PROMQL_FOR_P95_LATENCY_MS{service_name=\"{service_name}\"}"
+  }
+}

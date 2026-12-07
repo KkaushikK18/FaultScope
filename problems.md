@@ -335,10 +335,9 @@ Compose interpolates `FAULTSCOPE_POSTGRES_PASSWORD` directly into a PostgreSQL U
 
 These additional findings are either later hardening work or explicitly outside the v0.1 implementation.
 
-1. **Isolation Forest score saturation:** scores are clamped to the observed training range. A score outside that range saturates at 0 or 1 and is not a calibrated probability. The API/docs should continue to treat it as a relative indicator; a future model evaluation should define an improved calibration strategy.
-2. **Service deletion cost:** ORM relationship cascades may load/delete large telemetry histories through the ORM. For high-volume production data, consider database-side cascade behavior, partitioning, retention, or asynchronous deletion.
-3. **Smoke-test and ignore-rule maintenance:** `test_milestone2.ps1` uses a fixed service/environment and can conflict on repeated runs. `.gitignore` broadly ignores Markdown and PowerShell files, so future docs/scripts may need explicit unignore rules.
-4. **Live collection is not implemented:** the current product accepts normalized telemetry through its API. OpenTelemetry/Prometheus collection is a planned later phase in the project brief, not a v0.1 API defect.
+1. **Service deletion cost:** ORM relationship cascades may load/delete large telemetry histories through the ORM. For high-volume production data, consider database-side cascade behavior, partitioning, retention, or asynchronous deletion.
+2. **Smoke-test maintenance:** `test_milestone2.ps1` uses a fixed service/environment and can conflict on repeated runs. The v0.1 acceptance and demo flows use isolated or unique service identities instead.
+4. **Source-specific Prometheus mapping requires operator verification:** a configurable Prometheus adapter now polls five explicit PromQL expressions and sends normalized telemetry. Metric names, resource labels, CPU/memory denominators, and units vary by OpenTelemetry Demo version, so no default mapping is assumed; a live source still needs its observed queries configured and exercised.
 5. **Production hardening remains out of scope:** authentication/authorization, rate limiting, secret management, deployment-specific CORS configuration, and production operational policies are not supplied by this local-development project configuration.
 
 ## Validation performed
@@ -474,4 +473,87 @@ The following changes close every finding listed in the post-fix re-audit above.
 - Full Docker-backed suite, including the PostgreSQL integration test against a disposable PostgreSQL container: **89 passed**, with the same existing warning.
 - Two concurrent `init_db()` runs against an isolated temporary database completed; Alembic reported `0001_current_schema` afterward.
 - The temporary PostgreSQL container was stopped and removed. The existing FaultScope API/PostgreSQL Compose containers remained stopped, and the named PostgreSQL volume was preserved. No `docker compose down -v` command was run.
+- `.env` and `.env.example` contents were not inspected.
+
+## v0.1 completion work (2026-12-07)
+
+The following gaps were identified after the earlier audits. They affected whether the project could demonstrate the v0.1 Definition of Done, not just whether individual modules existed.
+
+### 1. The model training workflow had no independent validation
+
+**Problem:** the training command fitted Isolation Forest to every row in the requested window and reported only in-sample statistics. It provided no time-separated holdout and no controlled abnormal probe, so the project could not even perform a basic sanity check that training and inference behaved as intended. Training exceptions were also converted into `sys.exit()` inside the reusable function, making the training workflow difficult to test and compose.
+
+**Project impact:** a model could be published without any evidence about later baseline behavior or its response to a known severe deviation. The earlier milestone report also overclaimed automatic training and a non-blocking detection path.
+
+**Fix:** `scripts/train_anomaly_model.py` now sorts records by timestamp, fits on the oldest 80%, validates on the newest 20%, and records the holdout anomaly rate under an explicit assumed-normal caveat. It also evaluates synthetic multi-metric stress probes and saves the evaluation in model metadata. It requires the configured minimum number of fitting rows, saves only after evaluation succeeds, validates the requested window, and leaves process exit handling to the CLI entry point. These probes are smoke checks, not labeled benchmark results or calibrated performance claims.
+
+**Regression coverage:** unit tests verify chronological splitting, data-shape guards, valid stress-probe bounds, and the evaluation output. The PostgreSQL acceptance test inspects saved validation metadata.
+
+### 2. v0.1 had no single trained-ML-to-incident acceptance scenario
+
+**Problem:** the existing PostgreSQL integration test forced rule-based detection. Training, model persistence, service-scoped loading, abnormal telemetry, incident retrieval, and deduplication were not asserted in one sequence.
+
+**Project impact:** passing tests could give a false sense that the documented Definition of Done worked even if the persisted model could not be loaded for the right service or could not create an incident.
+
+**Fix:** `tests/integration/test_v01_acceptance.py` now uses an isolated PostgreSQL database and exercises service registration, API-ingested normal history, training and model artifact publication, service-specific model reload, normal inference, controlled abnormal telemetry, anomaly retrieval, incident retrieval, and active-incident deduplication. A reusable `scripts/run_phase1_demo.py` provides the same scenario against a deliberately selected local FaultScope environment and prints the IDs needed to inspect or clean up its records.
+
+**Safety:** the integration test is skipped unless `TEST_DATABASE_URL` is explicitly set. The demonstration script leaves its uniquely scoped service, telemetry, incident, and model artifact in the selected environment; it does not delete data implicitly.
+
+### 3. Detector endpoints could not target one service's model
+
+**Problem:** service-specific models already existed internally, but the HTTP detector status and reload endpoints were global-only.
+
+**Project impact:** after training, it was harder to verify that the intended service model—not merely any model artifact—was available and active for inference.
+
+**Fix:** `GET /api/v1/anomalies/detectors/info` and `POST /api/v1/anomalies/detectors/reload` accept an optional `service_id`. The no-parameter behavior remains compatible, while a supplied ID reports or reloads that service's model. Scoped status now reports unavailable when that specific service has no model, even if a different service has one.
+
+**Regression coverage:** a model for service A does not make the service-scoped status for service B report `available: true`.
+
+### 4. Isolation Forest calls did not guard the fixed feature contract
+
+**Problem:** the detector assumed callers always passed a finite two-dimensional five-feature matrix during training and a compatible vector during inference.
+
+**Project impact:** invalid direct callers or malformed inputs could fail inside scikit-learn with less useful errors; training with too few samples or invalid parameters was not rejected at the FaultScope boundary.
+
+**Fix:** detector training and inference now coerce to finite float64 data and validate dimensions/feature count; training requires at least two rows. Contamination and estimator count are validated before model fitting. Model loading also rejects a model/scaler pair unless both artifacts match the five-feature v0.1 contract, allowing inference to fall back to rules rather than fail on an incompatible artifact.
+
+**Regression coverage:** unit tests cover invalid training shapes and sample counts, plus artifacts trained with the wrong feature count. API telemetry remains validated by its Pydantic contract before reaching the detector.
+
+### 5. Prometheus/OpenTelemetry telemetry had no adapter boundary
+
+**Problem:** FaultScope accepted normalized API records only, despite the v0.1 plan to connect the OpenTelemetry Demo through Prometheus.
+
+**Project impact:** a live telemetry source had no supported bridge into the existing API pipeline. Hard-coding unobserved metric names or treating raw CPU/memory values as percentages would have produced incorrect telemetry and misleading detections.
+
+**Fix:** `scripts/prometheus_to_faultscope.py` now polls Prometheus instant queries at one shared evaluation time, requires exactly one result series per configured service/metric, validates all five normalized fields, and sends no partial snapshots. PromQL is supplied via a JSON config and must use `{service_name}` as an equality-label value inside a selector; the adapter rejects a placeholder placed elsewhere. `scripts/prometheus_queries.example.json` intentionally contains unconfigured placeholders rather than guessed mappings.
+
+**Limitation:** the adapter is covered with mocked Prometheus responses, but the OpenTelemetry Demo itself is not part of this repository and its exact running metric names/labels/units were not available for live verification. Configure queries only after inspecting that deployment; see `PHASE_1.md`.
+
+### 6. Phase 1 setup and prior milestone notes were stale
+
+**Problem:** the milestone quick start skipped model training, the milestone summary described detection as non-blocking, and the `.gitignore` Markdown rule would hide the requested phase guide.
+
+**Project impact:** readers could follow a partial rule-only walkthrough, get contradictory expectations about rollback behavior, or fail to include the new guide in version control.
+
+**Fix:** `PHASE_1.md` now describes the API-driven v0.1 flow, test isolation, full example, Prometheus query configuration, units, and cleanup. The milestone quick start points to it as the current source of truth, the old milestone summary has been corrected, and `.gitignore` explicitly allows the Phase 1 guide.
+
+### 7. Normalized Isolation Forest scores saturated at training extrema
+
+**Problem:** the old score transform min-max scaled every inference score against the training score range and clamped it to `[0, 1]`. A score beyond either training extreme became exactly `0` or `1`, causing incident severity to overstate out-of-range observations and discarding the relative distance beyond that range.
+
+**Project impact:** different unseen anomalies could become indistinguishable at score `1.0`, and a score was too tightly coupled to the particular training sample's extrema. This was especially misleading because the score is not a probability.
+
+**Fix:** normalized model scores now use a fixed logistic mapping centered on Isolation Forest's zero decision boundary: `1 / (1 + exp(decision_function / 0.1))`. The existing `predict()` output remains the anomaly decision, raw scores and the training score range remain available as diagnostics, and model info documents the mapping. Existing artifacts remain loadable; the score interpretation changes when served by the updated code. API clients must treat the value as a relative signal, never as probability.
+
+**Regression coverage:** unit tests assert monotonicity, the 0.5 decision-boundary mapping, and that scores outside training extrema remain informative rather than clamping to the endpoints.
+
+### Final validation for this completion work
+
+- `docker build --tag faultscope-v01-validation --file Dockerfile .` passed with the repository's pinned Python 3.11 dependencies.
+- Unit suite: **102 passed**, no warnings.
+- Full suite against a disposable PostgreSQL 16 container: **105 passed**, no warnings. This includes the trained-model v0.1 acceptance test, incompatible-artifact fallback coverage, and existing database-backed incident tests.
+- Started the API image against that disposable database, confirmed `GET /health` returned `ready`, and ran `scripts/run_phase1_demo.py` through the actual HTTP API. It passed model training/evaluation, service-scoped reload, normal inference, two abnormal inferences, incident retrieval, and deduplication (`anomaly_count: 2`).
+- Both CLI `--help` commands for the Phase 1 demo and Prometheus adapter completed successfully. Prometheus adapter behavior is unit-tested with mocked responses.
+- The disposable PostgreSQL/API containers were stopped and removed. The existing FaultScope Compose API/PostgreSQL containers remain stopped; the named database volume was not mounted or modified by these tests. No `docker compose down -v` command was run.
+- **Not claimed as live-verified:** the external OpenTelemetry Demo's metric names, resource labels, resource limits, and PromQL expressions were not available in this repository. The adapter is implemented and tested, but that environment-specific mapping must be populated and exercised against the Demo version being used.
 - `.env` and `.env.example` contents were not inspected.

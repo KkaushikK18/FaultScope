@@ -368,6 +368,15 @@ class ModelLoader:
                 raise TypeError("model artifact does not support Isolation Forest inference")
             if not callable(getattr(detector.scaler, "transform", None)):
                 raise TypeError("scaler artifact does not support feature transformation")
+
+            model_feature_count = getattr(detector.model, "n_features_in_", None)
+            scaler_feature_count = getattr(detector.scaler, "n_features_in_", None)
+            if model_feature_count != scaler_feature_count:
+                raise ValueError("model and scaler feature counts do not match")
+            if model_feature_count != 5:
+                raise ValueError(
+                    "model and scaler artifacts must match the five-feature v0.1 contract"
+                )
         except Exception as exc:
             logger.exception("Unable to load model artifacts from %s", model_path)
             raise ModelNotFoundException(f"{model_path}: {exc}") from exc

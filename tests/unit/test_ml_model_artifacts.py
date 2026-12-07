@@ -2,15 +2,21 @@
 
 import json
 import shutil
+
+import joblib
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
 import numpy as np
+import pytest
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
 from sqlalchemy.orm import Session
 
 from app.ml import model_loader as model_loader_module
 from app.ml.detectors.isolation_forest import IsolationForestDetector
+from app.core.exceptions import ModelNotFoundException
 from app.ml.model_loader import ModelLoader
 from app.services import anomaly_service as anomaly_service_module
 from app.services.anomaly_service import AnomalyService
@@ -166,6 +172,24 @@ def test_missing_or_corrupt_service_artifact_falls_back_to_rules(tmp_path, monke
     assert service._select_detector(use_ml=True) is service.rule_detector
 
 
+def test_model_loader_rejects_artifacts_with_wrong_feature_count(tmp_path):
+    loader = ModelLoader(str(tmp_path))
+    service_id = str(uuid4())
+    model_path = Path(_save_service_model(loader, service_id, 39))
+
+    wrong_shape = np.random.default_rng(5).normal(size=(32, 4))
+    scaler = StandardScaler().fit(wrong_shape)
+    model = IsolationForest(n_estimators=12, random_state=5).fit(
+        scaler.transform(wrong_shape)
+    )
+    joblib.dump(model, model_path / "model.joblib")
+    joblib.dump(scaler, model_path / "scaler.joblib")
+
+    with pytest.raises(ModelNotFoundException, match="five-feature v0.1 contract"):
+        loader.load_isolation_forest(service_id=service_id)
+    assert loader.list_service_models()[0]["available"] is False
+
+
 def test_detector_info_marks_corrupt_artifact_unavailable(tmp_path, monkeypatch):
     loader = ModelLoader(str(tmp_path))
     service_id = str(uuid4())
@@ -198,3 +222,21 @@ def test_detector_info_reports_service_scoped_models(tmp_path, monkeypatch):
     reloaded_info = service.get_detector_info()
     assert reloaded_info["ml_based"]["service_id"] is None
     assert reloaded_info["ml_based"]["services"][0]["service_id"] == service_id
+
+
+def test_service_scoped_detector_info_does_not_borrow_another_services_model(
+    tmp_path, monkeypatch
+):
+    loader = ModelLoader(str(tmp_path))
+    _save_service_model(loader, str(uuid4()), 53)
+    monkeypatch.setattr(anomaly_service_module, "ModelLoader", lambda: loader)
+
+    requested_service_id = str(uuid4())
+    info = AnomalyService(db=cast(Session, None)).get_detector_info(
+        service_id=requested_service_id
+    )
+
+    assert info["ml_based"]["available"] is False
+    assert info["ml_based"]["trained"] is False
+    assert info["ml_based"]["name"] is None
+    assert info["ml_based"]["services"][0]["available"] is True

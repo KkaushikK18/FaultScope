@@ -323,12 +323,21 @@ class AnomalyService:
         service_models = self.model_loader.list_service_models()
         loaded_for_current_service = self.ml_detector is not None
         available_for_any_service = any(model["available"] for model in service_models)
+        ml_available = (
+            loaded_for_current_service
+            if service_id is not None
+            else available_for_any_service
+        )
         ml_info = {
-            "available": loaded_for_current_service or available_for_any_service,
-            "trained": loaded_for_current_service or available_for_any_service,
+            "available": ml_available,
+            "trained": ml_available,
             "name": self.ml_detector.get_name()
             if self.ml_detector
-            else ("isolation_forest" if available_for_any_service else None),
+            else (
+                "isolation_forest"
+                if available_for_any_service and service_id is None
+                else None
+            ),
             "info": self.ml_detector.get_model_info() if self.ml_detector else None,
             "service_id": self._ml_service_id,
             "services": service_models,
