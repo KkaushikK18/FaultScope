@@ -95,8 +95,12 @@ class IncidentQueryParams(BaseModel):
     """
     Query parameters for fetching incidents.
     
-    Supports filtering by status, severity, and pagination.
+    Supports filtering by service, status, severity, and pagination.
     """
+    service_id: Optional[UUID] = Field(
+        default=None,
+        description="Filter by monitored service",
+    )
     status: Optional[IncidentStatus] = Field(
         default=None,
         description="Filter by incident status"

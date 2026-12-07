@@ -22,9 +22,10 @@ from app.ml.detectors.base_detector import BaseDetector
 from app.ml.detectors.rule_based import RuleBasedDetector
 from app.ml.detectors.isolation_forest import IsolationForestDetector
 from app.ml.model_loader import ModelLoader
-from app.core.exceptions import ServiceNotFoundException, ModelNotFoundException
+from app.core.exceptions import ModelNotFoundException
 from app.core.logging import get_logger
 from app.services.service_manager import ServiceManager
+from app.services.incident_service import IncidentService
 from app.core.config import get_settings
 
 logger = get_logger(__name__)
@@ -47,6 +48,7 @@ class AnomalyService:
         """
         self.db = db
         self.service_manager = ServiceManager(db)
+        self.incident_service = IncidentService(db)
         self.feature_extractor = FeatureExtractor()
         self.model_loader = ModelLoader()
         
@@ -100,14 +102,23 @@ class AnomalyService:
             detection_metadata=result.detection_metadata
         )
         
-        # Persist
         anomaly_result = self._persist_anomaly_result(anomaly_data)
         
-        if result.is_anomaly:
-            logger.info(
-                f"Anomaly detected for service {telemetry.service_id} "
-                f"using {detector.get_name()}"
-            )
+        try:
+            if result.is_anomaly:
+                self.incident_service.create_or_update_from_anomaly(
+                    anomaly_result,
+                    commit=False,
+                )
+                logger.info(
+                    f"Anomaly detected for service {telemetry.service_id} "
+                    f"using {detector.get_name()}"
+                )
+            self.db.commit()
+            self.db.refresh(anomaly_result)
+        except Exception:
+            self.db.rollback()
+            raise
         
         return anomaly_result
     
@@ -150,8 +161,7 @@ class AnomalyService:
         )
         
         self.db.add(anomaly)
-        self.db.commit()
-        self.db.refresh(anomaly)
+        self.db.flush()
         
         return anomaly
     

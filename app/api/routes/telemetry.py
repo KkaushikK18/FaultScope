@@ -61,17 +61,26 @@ def ingest_telemetry(
     """
     try:
         service = TelemetryService(db)
-        telemetry_record = service.ingest_telemetry(telemetry)
+        telemetry_record = service.ingest_telemetry(telemetry, commit=False)
         
-        # Run anomaly detection on ingested telemetry
-        from app.services.anomaly_service import AnomalyService
-        anomaly_service = AnomalyService(db)
-        
+        # Keep telemetry, anomaly, and incident persistence in one transaction.
         try:
+            from app.services.anomaly_service import AnomalyService
+            anomaly_service = AnomalyService(db)
             anomaly_service.detect_from_telemetry(telemetry_record, use_ml=True)
+        except ServiceNotFoundException:
+            db.rollback()
+            raise
         except Exception as anomaly_error:
-            # Log but don't fail ingestion if anomaly detection fails
-            logger.error(f"Anomaly detection failed: {anomaly_error}")
+            db.rollback()
+            logger.exception(
+                "Anomaly/incident processing failed for telemetry record %s; transaction rolled back",
+                telemetry_record.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Anomaly processing failed; telemetry was not stored",
+            ) from anomaly_error
         
         return telemetry_record
         
@@ -85,6 +94,8 @@ def ingest_telemetry(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Unexpected error ingesting telemetry: {e}")
         raise HTTPException(

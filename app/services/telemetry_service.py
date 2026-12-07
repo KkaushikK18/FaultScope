@@ -36,7 +36,12 @@ class TelemetryService:
         self.db = db
         self.service_manager = ServiceManager(db)
     
-    def ingest_telemetry(self, telemetry_data: TelemetryRecordCreate) -> TelemetryRecord:
+    def ingest_telemetry(
+        self,
+        telemetry_data: TelemetryRecordCreate,
+        *,
+        commit: bool = True,
+    ) -> TelemetryRecord:
         """
         Ingest and store telemetry record.
         
@@ -49,7 +54,8 @@ class TelemetryService:
             telemetry_data: Telemetry record data
             
         Returns:
-            TelemetryRecord: Stored telemetry record
+            TelemetryRecord: Stored telemetry record. When ``commit`` is False,
+                the caller owns the surrounding transaction.
             
         Raises:
             ServiceNotFoundException: If service doesn't exist
@@ -79,8 +85,10 @@ class TelemetryService:
         
         try:
             self.db.add(telemetry)
-            self.db.commit()
-            self.db.refresh(telemetry)
+            self.db.flush()
+            if commit:
+                self.db.commit()
+                self.db.refresh(telemetry)
             
             logger.info(f"Telemetry record {telemetry.id} created successfully")
             return telemetry
